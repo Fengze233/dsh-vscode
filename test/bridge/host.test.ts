@@ -30,6 +30,16 @@ test('handleBridgeMessage 转发 openExternal 到外部浏览器', async () => {
   assert.deepEqual(calls, ['https://a.b']);
 });
 
+test('handleBridgeMessage 转发 mailto 外链（交给系统邮件客户端，issue：点邮箱面板空白）', async () => {
+  const calls: string[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenExternal', url: 'mailto:312780179@qq.com' }, {
+    openExternal: async (u) => { calls.push(u); return true; },
+    openTextDocument: async () => {},
+    showWarning: () => {},
+  });
+  assert.deepEqual(calls, ['mailto:312780179@qq.com']);
+});
+
 test('handleBridgeMessage 拒绝危险协议的 openExternal', async () => {
   // javascript: 协议不允许走 openExternal（纵深防御，即使桥接侧已过滤）
   let called = false;

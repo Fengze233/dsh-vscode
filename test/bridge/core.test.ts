@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isAllowedExternalUrl,
+  anchorClickAction,
   buildOpenExternalMessage,
   buildOpenFileMessage,
   cwdMissReason,
@@ -90,12 +91,28 @@ test('resolveFileEntryPath：非法输入不抛错', () => {
   assert.equal(resolveFileEntryPath({} as unknown as never), null);
 });
 
-test('isAllowedExternalUrl 仅放行 http/https', () => {
+test('isAllowedExternalUrl 放行 http/https/mailto，拒绝其它协议', () => {
   assert.equal(isAllowedExternalUrl('https://example.com/a'), true);
   assert.equal(isAllowedExternalUrl('http://127.0.0.1:3080/x'), true);
+  // mailto：会话里的邮箱地址渲染成 <a href="mailto:…">，必须放行才能交给系统邮件客户端
+  assert.equal(isAllowedExternalUrl('mailto:312780179@qq.com'), true);
   assert.equal(isAllowedExternalUrl('javascript:alert(1)'), false);
   assert.equal(isAllowedExternalUrl('file:///etc/passwd'), false);
+  assert.equal(isAllowedExternalUrl('tel:10086'), false);
   assert.equal(isAllowedExternalUrl(''), false);
+});
+
+test('anchorClickAction 分类 <a> 点击（防 iframe 导航成空白页）', () => {
+  assert.equal(anchorClickAction('https://a.b/c'), 'open');
+  assert.equal(anchorClickAction('mailto:312780179@qq.com'), 'open');
+  // 未列入白名单的显式协议：必须拦截，绝不能放行 iframe 自己导航
+  assert.equal(anchorClickAction('tel:10086'), 'block');
+  assert.equal(anchorClickAction('javascript:alert(1)'), 'block');
+  assert.equal(anchorClickAction('file:///C:/x'), 'block');
+  // 空/非法 URL 不干预（点击交给页面默认行为）
+  assert.equal(anchorClickAction(''), 'ignore');
+  assert.equal(anchorClickAction('http://[::1'), 'ignore');
+  assert.equal(anchorClickAction(null as unknown as string), 'ignore');
 });
 
 test('buildOpenExternalMessage 构造消息', () => {

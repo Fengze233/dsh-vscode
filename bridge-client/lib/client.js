@@ -468,13 +468,24 @@ window.__ModuleLoader__.load({
         if (bridgeToken === "") return; // 未握手（普通浏览器打开）不激活
         const target = e.target;
         if (!target || typeof target.closest !== "function") return;
-        // 外链：DSH 前端渲染为 <a target="_blank">，白名单校验后转发系统浏览器打开
+        // 外链：DSH 前端给 http(s) 链接挂了 target="_blank"，但 mailto:/tel: 等就是普通 <a href>，
+        // 点击会让 iframe 自己导航；VS Code 无法处理外部协议 → 空白页（issue：点邮箱后界面空白）。
+        // 因此统一拦截：白名单协议转发给扩展打开，其余显式协议只阻止导航。
         const anchor = target.closest("a");
-        if (anchor && isAllowedExternalUrl(anchor.href)) {
-          e.preventDefault();
-          e.stopPropagation();
-          parent.postMessage(buildOpenExternalMessage(anchor.href), "*");
-          return;
+        if (anchor) {
+          const action = anchorClickAction(anchor.href);
+          if (action === "open") {
+            e.preventDefault();
+            e.stopPropagation();
+            parent.postMessage(buildOpenExternalMessage(anchor.href), "*");
+            return;
+          }
+          if (action === "block") {
+            // 未列入白名单的显式协议：禁止 iframe 导航，避免整片空白
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
         }
         // 文件入口按钮：markdown 文件名（CSS Module 哈希类名）/ produced 芯片 / present 卡片
         // 统一走 FILE_ENTRY_SELECTOR + resolveFileEntryPath（替代原先恒不命中的
