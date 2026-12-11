@@ -114,6 +114,9 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     atob: (globalThis as any).atob?.bind(globalThis),
     Response: globalThis.Response,
     fetch: globalThis.fetch,
+    // 浏览器原生 URL 在 vm 新上下文里不是内建全局，需显式注入：
+    // 桥接的协议白名单（http/https/mailto 判定）依赖 new URL(...)
+    URL: globalThis.URL,
     setTimeout,
     clearTimeout,
     // —— 撤销/重做测试用 DOM 桩 ——
@@ -559,6 +562,44 @@ test('Critical 回归：视觉成功路径消费缓存后，同名新图不会�
     const saves = b.parentMessages.filter((m) => m.kind === 'saveImage');
     assert.equal(saves.length, 1, '只应落盘一次（第二次的新图）');
     assert.equal(saves[0].dataB64, NEW, '必须落盘新图片字节，绝不能命中同名旧缓存（静默发错图）');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给扩展打开；未白名单协议只阻止导航', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+
+    // 模拟点击 <a>：记录 preventDefault 是否被调用
+    const click = (href: string) => {
+      let prevented = false;
+      const anchor: any = {
+        href,
+        closest: (sel: string) => (sel === 'a' ? anchor : null),
+      };
+      b.emitDoc('click', { target: anchor, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const opened = () => b.parentMessages.filter((m: any) => m.kind === 'openExternal');
+
+    // mailto：必须阻止默认导航，并向上转发 openExternal（绝不留在 iframe 里导航成空白页）
+    assert.equal(click('mailto:312780179@qq.com'), true, 'mailto 必须 preventDefault');
+    assert.equal(opened().length, 1);
+    assert.equal(opened()[0].url, 'mailto:312780179@qq.com');
+
+    // http(s) 行为不变：拦截并转发
+    assert.equal(click('https://example.com/a'), true);
+    assert.equal(opened().length, 2);
+    assert.equal(opened()[1].url, 'https://example.com/a');
+
+    // 未列入白名单的显式协议：只阻止导航，不转发
+    assert.equal(click('tel:10086'), true, 'tel: 必须 preventDefault');
+    assert.equal(click('file:///C:/passwd'), true, 'file: 必须 preventDefault');
+    assert.equal(click('javascript:alert(1)'), true, 'javascript: 必须 preventDefault');
+    assert.equal(opened().length, 2, '未白名单协议不应转发 openExternal');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }

@@ -2,17 +2,46 @@
 // 说明：本文件是唯一实现与单测目标；生产环境在构建时（scripts/build.mjs）把它
 // 内联进 client.js 工厂，保证"生产运行的逻辑 = 单测验证的逻辑"同一份源码。
 
-// 外链协议白名单：只允许 http/https，杜绝 javascript:/file: 等危险协议
+// 外链协议白名单：http/https 交给系统浏览器，mailto 交给系统邮件客户端；
+// 其余协议（javascript:/file:/tel:/自定义 scheme）一律不放行，杜绝危险协议。
+const OPENABLE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+// 外链协议白名单：只允许 http/https/mailto，杜绝 javascript:/file: 等危险协议
 export function isAllowedExternalUrl(url) {
   // 非字符串或空串一律拒绝
   if (typeof url !== 'string' || url.trim() === '') return false;
   try {
     // 用 URL 解析取协议；无效 URL 会抛错，落入 catch 返回 false
     const protocol = new URL(url).protocol;
-    return protocol === 'http:' || protocol === 'https:';
+    return OPENABLE_PROTOCOLS.has(protocol);
   } catch {
     return false;
   }
+}
+
+/**
+ * 判定一次 <a> 点击该怎么处理（issue：点击会话里的邮箱地址后整个面板空白）。
+ *
+ * 背景：DSH 前端只给 http(s) 链接挂 target="_blank" 与 onClick 处理器；mailto: 等
+ * 其它协议就是普通 <a href>，点击会走「iframe 自身导航」。VS Code webview 无法处理
+ * 外部协议，导航失败后 iframe 停在错误页 = 面板整片空白，只能重启恢复。
+ *
+ * - 'open'  ：协议在白名单内 → 阻止默认导航，转发给扩展 vscode.env.openExternal
+ * - 'block' ：带显式协议但不在白名单（mailto 之外的 tel:/file:/自定义 scheme 等）→
+ *             只阻止默认导航，绝不让 iframe 自己导航（宁可无反应，也不能变空白）
+ * - 'ignore'：空/非法 URL，不干预（页面内相对链接、锚点解析后是 http(s)，会走 'open'）
+ *
+ * @param url 已解析的 anchor.href
+ */
+export function anchorClickAction(url) {
+  if (typeof url !== 'string' || url.trim() === '') return 'ignore';
+  let protocol;
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    return 'ignore';
+  }
+  return OPENABLE_PROTOCOLS.has(protocol) ? 'open' : 'block';
 }
 
 // 构造"打开外链"消息（父页面 → 扩展 → 系统浏览器）

@@ -1,8 +1,14 @@
 // bridge-client/lib/core.d.ts — core.js 的类型声明（供 TS 侧 import 获得类型）
 // 与 core.js 的运行时导出保持一致；纯逻辑无 DOM，可在 node 环境 import。
 
-/** 外链协议白名单：仅 http/https 且非空返回 true */
+/** 外链协议白名单：仅 http/https/mailto 且非空返回 true */
 export function isAllowedExternalUrl(url: string): boolean;
+
+/**
+ * <a> 点击分类（issue：点邮箱地址后整个面板空白）：
+ * 'open' 转发系统打开 / 'block' 只阻止 iframe 导航 / 'ignore' 不干预。
+ */
+export function anchorClickAction(url: string): 'open' | 'block' | 'ignore';
 
 /** 构造"打开外链"消息 */
 export function buildOpenExternalMessage(url: string): { kind: 'openExternal'; url: string };
