@@ -56,6 +56,8 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
   const windowListeners: Map<string, Set<(...a: any[]) => void>> = new Map();
   const docListeners: Map<string, Set<(...a: any[]) => void>> = new Map();
   const parentMessages: any[] = [];
+  // document.getElementById 的桩注册表：ChangedFiles 卡片按 id 从隐藏 span 取路径
+  const docElements = new Map<string, any>();
   let loadedPlugin: any = null;
 
   const emitWin = (type: string, data: unknown) => {
@@ -98,6 +100,9 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
       (docListeners.get(type) ?? (docListeners.set(type, new Set()).get(type)!)).add(fn);
     },
     activeElement: null,
+    // ChangedFiles 卡片点击：文件绝对路径在 aria-describedby 指向的隐藏 span 里，
+    // 桥接用 document.getElementById 取；测试按 id 注册桩元素。
+    getElementById(id: string) { return docElements.get(id) ?? null; },
     // undo/redo 返回 false：模拟「React 受控输入框原生撤销栈为空」，强制走桥接手动手栈
     execCommand(cmd: string) { return cmd !== 'undo' && cmd !== 'redo'; },
     createElement() { return { textContent: '', style: {}, append() {}, setAttribute() {}, addEventListener() {} }; },
@@ -153,6 +158,7 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     document: fakeDocument,
     windowListeners,
     docListeners,
+    docElements,
     parentMessages,
     emitWin,
     emitDoc,
@@ -613,6 +619,66 @@ test('issue #6：Cmd+Z 撤销 / Cmd+Shift+Z 重做（原生 execCommand 失效�
     // 重做第二段 → hello world
     keydown({ key: 'z', metaKey: true, ctrlKey: false, shiftKey: true, preventDefault() {}, stopPropagation() {} });
     assert.equal(ta._v, 'hello world', '再次重做应恢复 hello world');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击「本轮改动」（ChangedFiles）文件行 → 用 VS Code diff 打开，而不是 DSH 内置 review', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // DSH 把文件绝对路径放在按钮 aria-describedby 指向的隐藏 span 里：
+    // <button aria-describedby="p0">…</button><span id="p0" hidden>/ws/src/a.ts</span>
+    b.docElements.set('path-p0', { textContent: '/ws/src/a.ts' });
+
+    const clickRow = (attrs: Record<string, string>) => {
+      let prevented = false;
+      const button: any = {
+        getAttribute: (name: string) => attrs[name] ?? null,
+        closest: (sel: string) => (sel === 'a' ? null : button),
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const opened = (kind: string) => b.parentMessages.filter((m: any) => m.kind === kind);
+
+    // 文件行：阻止 DSH 打开 review，改为转发 openDiff（扩展侧用 git HEAD 基线开 VS Code diff）
+    assert.equal(clickRow({ 'aria-describedby': 'path-p0' }), true, '文件行必须 preventDefault');
+    assert.equal(opened('openDiff').length, 1);
+    assert.equal(opened('openDiff')[0].path, '/ws/src/a.ts');
+    assert.equal(opened('openFile').length, 0, '不应再退回普通打开');
+
+    // 多文件卡头没有 aria-describedby（打开的是整轮 review），保持 DSH 行为：不拦截
+    assert.equal(clickRow({}), false, '多文件卡头不应被拦截');
+    // 折叠开关同理
+    assert.equal(clickRow({ 'aria-expanded': 'false' }), false, '折叠开关不应被拦截');
+    assert.equal(opened('openDiff').length, 1, '解析不出路径时不应转发 openDiff');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 → 用 VS Code 打开文件', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // ToolRow 的文件链接：<div data-tool="read"><button class="fileLink_xxx">src/a.ts</button></div>
+    // 路径就是按钮文案（DSH 已按 cwd 相对化；扩展侧再按会话 cwd 拼绝对路径）
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => (sel === 'a' ? null : button),
+    };
+    let prevented = false;
+    b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+
+    assert.equal(prevented, true, '工具行文件链接必须 preventDefault');
+    const opened = b.parentMessages.filter((m: any) => m.kind === 'openFile');
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].path, 'src/a.ts');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }
