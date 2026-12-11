@@ -462,7 +462,44 @@ window.__ModuleLoader__.load({
       if (menuEl) menuEl.style.display = "none";
     }
 
-    // —— DOM 拦截：外链与文件入口（markdown 文件名 / produced 芯片 / present 卡片）点击 → postMessage 转发给父页面（扩展） ——
+    // 把「在 VS Code 里打开文件」转发给扩展宿主：带上会话 cwd，
+    // 相对路径才能按会话目录解析（issue #32）；取不到时退回工作区根兜底。
+    // 取 cwd 只为「相对路径按会话目录解析」：DSH 页面结构变化时不能让整个点击变哑，
+    // 因此取值包一层 try/catch，失败就按旧行为（不带 cwd）转发。
+    function postPathMessage(filePath, build) {
+      let sessionCwd;
+      let cwdMiss;
+      try {
+        sessionCwd = resolveSessionCwd(dshCtx, lastSeenSessionId);
+        // 取不到时记录「卡在哪一步」：扩展侧的提示会把它一并显示出来，
+        // 用户无需开 DevTools 就能反馈（no-ctx = cordis 未注入上下文）。
+        if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, lastSeenSessionId);
+      } catch (err) {
+        cwdMiss = 'resolver-threw';
+        console.log("[dsh-vscode-bridge] resolveSessionCwd failed; open without cwd", err);
+      }
+      if (sessionCwd === undefined) {
+        console.log("[dsh-vscode-bridge] openFile without session cwd:", cwdMiss);
+      }
+      parent.postMessage(build(filePath, sessionCwd, cwdMiss), "*");
+    }
+
+    function postOpenFile(filePath) {
+      postPathMessage(filePath, buildOpenFileMessage);
+    }
+
+    function postOpenDiff(filePath) {
+      postPathMessage(filePath, buildOpenDiffMessage);
+    }
+
+    // 按 id 取元素（ChangedFiles 卡片的文件绝对路径放在 aria-describedby 指向的 span 里）；
+    // 老测试桩可能没有 getElementById，缺了就当取不到，不能因此让点击变哑。
+    function elementById(id) {
+      if (typeof document.getElementById !== "function") return null;
+      return document.getElementById(id);
+    }
+
+    // —— DOM 拦截：外链与文件入口（markdown 文件名 / produced 芯片 / present 卡片 / 本轮改动卡片）点击 → postMessage 转发给父页面（扩展） ——
     function bindLinkInterception() {
       document.addEventListener("click", (e) => {
         if (bridgeToken === "") return; // 未握手（普通浏览器打开）不激活
@@ -485,26 +522,22 @@ window.__ModuleLoader__.load({
           if (path !== null && path !== "") {
             e.preventDefault();
             e.stopPropagation();
-            // 带上会话 cwd：DSH 会话 cwd 与 VS Code 工作区根不一致时，
-            // 相对路径必须按会话 cwd 解析，否则会打开错文件或报不存在（issue #32）。
-            // 取不到 cwd 时不带该字段，由扩展侧退回工作区根兜底（旧行为）。
-            // 取 cwd 只为「相对路径按会话目录解析」：DSH 页面结构变化时不能让整个点击变哑，
-            // 因此取值包一层 try/catch，失败就按旧行为（不带 cwd）转发。
-            let sessionCwd;
-            let cwdMiss;
-            try {
-              sessionCwd = resolveSessionCwd(dshCtx, lastSeenSessionId);
-              // 取不到时记录「卡在哪一步」：扩展侧的提示会把它一并显示出来，
-              // 用户无需开 DevTools 就能反馈（no-ctx = cordis 未注入上下文）。
-              if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, lastSeenSessionId);
-            } catch (err) {
-              cwdMiss = 'resolver-threw';
-              console.log("[dsh-vscode-bridge] resolveSessionCwd failed; open without cwd", err);
-            }
-            if (sessionCwd === undefined) {
-              console.log("[dsh-vscode-bridge] openFile without session cwd:", cwdMiss);
-            }
-            parent.postMessage(buildOpenFileMessage(path, sessionCwd, cwdMiss), "*");
+            postOpenFile(path);
+            return;
+          }
+        }
+        // 「本轮改动」卡片（ChangedFiles，标题形如 “Edited N files”）：DSH 点行/单文件卡头会打开
+        // 它自己的右侧 review 面板；在 VS Code 里改为用 VS Code 的 diff 编辑器打开该文件
+        // （基线为 git HEAD；非 git 工作区由扩展侧回退成直接打开文件）。
+        // 多文件卡头没有 aria-describedby（打开的是整轮 review，不是单个文件），保持 DSH 行为。
+        const changedBtn = target.closest("[data-changed-files] button");
+        if (changedBtn) {
+          const changedPath = resolveChangedFilePath(changedBtn, elementById);
+          if (changedPath !== null && changedPath !== "") {
+            e.preventDefault();
+            e.stopPropagation();
+            postOpenDiff(changedPath);
+            return;
           }
         }
       }, true); // 捕获阶段：先于 DSH 自身处理器

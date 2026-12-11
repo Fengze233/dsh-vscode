@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs/promises';
 import { ServiceManager } from '../service/manager';
 import { handleBridgeMessage } from '../bridge/host';
+import { readGitOriginal } from '../bridge/git-original';
 import { classifyRemote, toLocalhostUrl, type RemoteKind } from '../remote';
 import { t } from '../i18n';
 import {
@@ -48,6 +49,11 @@ export interface PanelProviderUiOpts {
    * 绑定成功/失败都会回调一次（页面销毁时不会回调）。
    */
   onWorkspaceBootstrapAck?: (ok: boolean, reason?: string) => void;
+  /**
+   * 用 VS Code 原生 diff 打开一个文件的改动（v0.6.0：会话里「本轮改动」卡片）。
+   * before 是基线文本（git HEAD，新增文件为空串）；缺省时回退为直接打开文件。
+   */
+  openDiff?: (args: { path: string; before: string; title: string }) => Thenable<void>;
 }
 
 export class DshPanelProvider implements vscode.WebviewViewProvider {
@@ -316,6 +322,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         break;
       case 'bridgeOpenExternal':
       case 'bridgeOpenFile':
+      case 'bridgeOpenDiff':
       case 'bridgeSaveImage':
       case 'bridgeDeleteImages':
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
@@ -376,6 +383,23 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       rmFile: async (p) => {
         await nodeFs.unlink(p);
       },
+      // 「在 VS Code 里看改动」：读当前文件文本 + git HEAD 基线 + 打开原生 diff。
+      // 读不到（二进制/不存在）时由 host 回退成直接打开文件，绝不让点击变哑。
+      readGitOriginal: async (p) => await readGitOriginal(p),
+      readFileText: async (p) => {
+        try {
+          const buf = await nodeFs.readFile(p);
+          if (buf.includes(0)) return null; // 二进制文件不做 diff
+          return buf.toString('utf8');
+        } catch {
+          return null;
+        }
+      },
+      ...(this.ui.openDiff === undefined ? {} : {
+        openDiff: async (args: { path: string; before: string; name: string }) => {
+          await this.ui.openDiff!({ path: args.path, before: args.before, title: t('diff.title', { name: args.name }) });
+        },
+      }),
       // 回执：由顶层握手脚本转发回 iframe（saveImageAck / deleteImagesAck）。
       // 宿主可能已被销毁（关闭编辑区标签页与桥接回执的竞态），投递失败不应冒到用户面前。
       reply: async (m) => {

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   isAllowedExternalUrl,
   buildOpenExternalMessage,
+  buildOpenDiffMessage,
   buildOpenFileMessage,
   cwdMissReason,
   resolveSessionCwd,
@@ -19,6 +20,7 @@ import {
   buildReadTextAck,
   FILE_ENTRY_SELECTOR,
   resolveFileEntryPath,
+  resolveChangedFilePath,
   workspaceBootstrapRoot,
   workspaceListsReady,
   buildWorkspaceBootstrapAck,
@@ -44,6 +46,9 @@ test('FILE_ENTRY_SELECTOR 覆盖三类文件入口', () => {
   // produced 芯片 / present 卡片预览面：稳定 data 属性 + title
   assert.ok(FILE_ENTRY_SELECTOR.includes('[data-produced-files-row] button[title]'));
   assert.ok(FILE_ENTRY_SELECTOR.includes('[data-presented-file] button[title]'));
+  // 工具行（chat 处理过程 / trajectory）的文件链接：hashed 类名 + 归属到 data-tool 行
+  assert.ok(FILE_ENTRY_SELECTOR.includes('[data-tool] button[class*="fileLink"]'));
+  assert.ok(FILE_ENTRY_SELECTOR.includes('[data-tool] button[class*="fileTargetLink"]'));
 });
 
 test('resolveFileEntryPath：title 优先（title 才是路径，aria-label 是动作文案）', () => {
@@ -90,6 +95,34 @@ test('resolveFileEntryPath：非法输入不抛错', () => {
   assert.equal(resolveFileEntryPath({} as unknown as never), null);
 });
 
+test('resolveChangedFilePath：从 aria-describedby 指向的隐藏 span 取绝对路径', () => {
+  // ChangedFiles 卡片：文件行/单文件卡头带 aria-describedby，路径在隐藏 span 的文本里
+  const btn = (described: string | null) => ({
+    getAttribute: (name: string) => (name === 'aria-describedby' ? described : null),
+  });
+  const els: Record<string, { textContent: string }> = {
+    p0: { textContent: '/ws/src/a.ts' },
+    'p0-1': { textContent: '/ws/src/b.ts' },
+    '  ': { textContent: '/ws/trim.ts' },
+  };
+  const getById = (id: string) => els[id] ?? null;
+
+  assert.equal(resolveChangedFilePath(btn('p0'), getById), '/ws/src/a.ts');
+  // 多文件卡头没有 aria-describedby（打开整轮 review）：返回 null，保持 DSH 行为
+  assert.equal(resolveChangedFilePath(btn(null), getById), null);
+  assert.equal(resolveChangedFilePath(btn(''), getById), null);
+  // 隐藏 span 存在但为空 / id 不存在 / id 带空白：都返回 null（不能把空串当路径）
+  assert.equal(resolveChangedFilePath(btn('missing'), getById), null);
+  assert.equal(resolveChangedFilePath(btn('p0  p0-1'), getById), '/ws/src/a.ts');
+  assert.equal(resolveChangedFilePath(btn(' p0-1 '), getById), '/ws/src/b.ts');
+  // 防御：非法按钮 / getById 缺失或抛错不抛异常
+  assert.equal(resolveChangedFilePath(null as unknown as never, getById), null);
+  assert.equal(resolveChangedFilePath({} as unknown as never, getById), null);
+  assert.equal(resolveChangedFilePath(btn('p0'), undefined as unknown as never), null);
+  assert.equal(resolveChangedFilePath(btn('p0'), () => { throw new Error('x'); }), null);
+  assert.equal(resolveChangedFilePath(btn('p0'), () => ({})), null);
+});
+
 test('isAllowedExternalUrl 仅放行 http/https', () => {
   assert.equal(isAllowedExternalUrl('https://example.com/a'), true);
   assert.equal(isAllowedExternalUrl('http://127.0.0.1:3080/x'), true);
@@ -100,6 +133,14 @@ test('isAllowedExternalUrl 仅放行 http/https', () => {
 
 test('buildOpenExternalMessage 构造消息', () => {
   assert.deepEqual(buildOpenExternalMessage('https://a.b/c'), { kind: 'openExternal', url: 'https://a.b/c' });
+});
+
+test('buildOpenDiffMessage 与 buildOpenFileMessage 同形（cwd/诊断字段可选）', () => {
+  assert.deepEqual(buildOpenDiffMessage('/ws/a.ts', undefined), { kind: 'openDiff', path: '/ws/a.ts' });
+  assert.deepEqual(buildOpenDiffMessage('src/a.ts', '/ws'), { kind: 'openDiff', path: 'src/a.ts', cwd: '/ws' });
+  assert.deepEqual(buildOpenDiffMessage('src/a.ts', undefined, 'no-ctx'), {
+    kind: 'openDiff', path: 'src/a.ts', missReason: 'no-ctx',
+  });
 });
 
 test('buildOpenFileMessage 携带可选 cwd', () => {

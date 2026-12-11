@@ -14,6 +14,13 @@ export function buildOpenFileMessage(
   missReason?: string,
 ): { kind: 'openFile'; path: string; cwd?: string; missReason?: string };
 
+/** 构造"用 VS Code diff 打开改动"消息（与 openFile 同形；扩展侧以 git HEAD 为基线） */
+export function buildOpenDiffMessage(
+  path: string,
+  cwd: string | undefined,
+  missReason?: string,
+): { kind: 'openDiff'; path: string; cwd?: string; missReason?: string };
+
 /** 诊断未取到会话 cwd 的原因（no-ctx / no-sessions-api / no-session-id / session-not-in-list / session-has-no-cwd / probe-failed） */
 export function cwdMissReason(ctx: unknown, sessionId: unknown): string;
 
@@ -40,13 +47,22 @@ export function buildWorkspaceBootstrapAck(ok: unknown, reason?: unknown): { kin
 
 /**
  * DSH 页面里「文件入口」按钮的稳定选择器（issue #22）：
- * 覆盖 markdown 文件名（CSS Module 哈希类名）/ produced 芯片 / present 卡片，
- * 并排除 aria-haspopup 的宿主菜单按钮。
+ * 覆盖 markdown 文件名（CSS Module 哈希类名）/ produced 芯片 / present 卡片 /
+ * 工具行文件链接（fileLink、fileTargetLink），并排除 aria-haspopup 的宿主菜单按钮。
  */
 export const FILE_ENTRY_SELECTOR: string;
 
 /** 从被点击的文件入口按钮解析要转发的路径（title 优先；aria-label 仅作兜底）；无法判断返回 null */
 export function resolveFileEntryPath(btn: unknown): string | null;
+
+/**
+ * 从「本轮改动」卡片（ChangedFiles）的按钮解析文件路径：
+ * 读 aria-describedby 指向的隐藏 span 文本；取不到返回 null（多文件卡头保持 DSH 行为）。
+ */
+export function resolveChangedFilePath(
+  btn: unknown,
+  getById: (id: string) => { textContent?: string } | null | undefined,
+): string | null;
 
 /** 构造"工作区同步回执"消息（bridgeAck，path 可选；version 为桥接包版本） */
 export function buildSyncWorkspaceAck(ok: boolean, path?: string, version?: string): { kind: 'bridgeAck'; ok: boolean; path?: string; version?: string };
