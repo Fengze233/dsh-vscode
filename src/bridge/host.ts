@@ -184,6 +184,10 @@ export interface BridgeMessageDeps {
   readGitOriginal?: (path: string) => Thenable<string | null>;
   /** 用 VS Code 原生 diff 打开改动（after 由 workspaceRoot/path 指向的文件提供）—— 同上 */
   openDiff?: (args: { path: string; before: string; name: string }) => Thenable<void>;
+  /** 「本轮改动」清单缓存读取（扩展宿主持久化）——v0.6.0 历史保留用；缺省则回放不了 */
+  loadCachedSummary?: (key: string) => Thenable<unknown | undefined>;
+  /** 「本轮改动」清单缓存写入（扩展宿主持久化）—— 同上 */
+  saveCachedSummary?: (key: string, payload: unknown) => Thenable<void>;
 }
 
 /**
@@ -263,6 +267,34 @@ export function resolveBridgePath(raw: string, sessionCwd: string | undefined, w
  * 处理桥接消息：外链打开走协议白名单，文件跳转走路径解析。
  */
 export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessageDeps): Promise<void> {
+  if (msg.type === 'bridgeCacheSummaryPut') {
+    // 「本轮改动」清单：成功响应的 summary 存进扩展宿主持久化，重启 DSH 后回放用。
+    // 缓存失败（globalState 写失败/配额）不影响页面自身，直接忽略。
+    if (deps.saveCachedSummary !== undefined && msg.key !== '') {
+      try {
+        await deps.saveCachedSummary(msg.key, msg.payload);
+      } catch {
+        /* 缓存失败不影响页面 */
+      }
+    }
+    return;
+  }
+  if (msg.type === 'bridgeCacheSummaryGet') {
+    // 页面在 summary 请求 404 时来取缓存；无论有没有都回执（bridge 侧有 3s 超时兜底）。
+    let payload: unknown;
+    if (deps.loadCachedSummary !== undefined && msg.key !== '') {
+      try {
+        payload = await deps.loadCachedSummary(msg.key);
+      } catch {
+        payload = undefined;
+      }
+    }
+    await deps.reply?.({
+      type: 'bridgeCacheSummaryAck', requestId: msg.requestId,
+      ...(payload === undefined ? {} : { payload }),
+    });
+    return;
+  }
   if (msg.type === 'bridgeOpenExternal') {
     // 协议白名单：仅 http/https（与桥接侧白名单双重校验，纵深防御）
     if (/^https?:\/\//i.test(msg.url)) {

@@ -34,7 +34,11 @@ const REJECT_BODY = {
 const ACCEPT_BODY = { rpcId: 'orig-1', result: { ok: true, value: { accepted: true } } };
 
 /** 构造并加载桥接工厂，返回可调用的沙箱句柄 */
-function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Response> }) {
+function loadBridge(opts: {
+  fetch: (input: unknown, init: any) => Promise<Response>
+  /** 「本轮改动」清单缓存桩：扩展宿主按 key 返回缓存 payload（undefined = 无缓存） */
+  summaryCache?: (key: string) => unknown
+}) {
   const outDir = join(tmpdir(), 'dsh-bridge-it-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
   // 静默构建（buildBridgeClient 会 console.log 一行，避免污染 node --test 的 TAP 流——
   // 与其它测试并行时可能导致 runner 反序列化失败（Unable to deserialize cloned data））
@@ -75,6 +79,12 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
         emitWin('message', { kind: 'saveImageAck', requestId: msg.requestId, ok: true, path: '/ws/' + msg.name });
       } else if (msg?.kind === 'deleteImages') {
         emitWin('message', { kind: 'deleteImagesAck', requestId: msg.requestId, ok: true });
+      } else if (msg?.kind === 'cacheSummaryGet' && typeof msg.requestId === 'string') {
+        // 「本轮改动」清单缓存：扩展宿主桩按 key 回放（无缓存时省略 payload）
+        const cached = opts.summaryCache?.(msg.key);
+        emitWin('message', cached === undefined
+          ? { kind: 'cacheSummaryAck', requestId: msg.requestId }
+          : { kind: 'cacheSummaryAck', requestId: msg.requestId, payload: cached });
       }
     },
   };
@@ -92,6 +102,8 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     getSelection() { return null; },
     innerWidth: 1280,
     innerHeight: 800,
+    // 「本轮改动」清单缓存按 location 解析相对 URL（DSH 客户端用 document 相对地址 fetch）
+    location: { href: 'http://127.0.0.1:3080/?token=test' },
     // 测试默认把「模型看完即删」的 TTL 设为 30ms：批次自动快速删除，避免测试结束时残留定时器
     __dshBridgeImageTtlMs: 30,
   };
@@ -119,6 +131,8 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     atob: (globalThis as any).atob?.bind(globalThis),
     Response: globalThis.Response,
     fetch: globalThis.fetch,
+    // 浏览器原生 URL 在 vm 新上下文里不是内建全局：协议判定 / 清单缓存 URL 解析都要用到
+    URL: globalThis.URL,
     setTimeout,
     clearTimeout,
     // —— 撤销/重做测试用 DOM 桩 ——
@@ -681,5 +695,55 @@ test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 �
     assert.equal(opened[0].path, 'src/a.ts');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('「本轮改动」清单：成功响应写入缓存；重启后 404 用缓存回放 200，无缓存保持 404', async () => {
+  const SUMMARY = {
+    turn: 1, total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const url = 'http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7';
+
+  // ① 成功响应 → 把 summary 交给父页面（扩展宿主）缓存
+  const ok = loadBridge({ fetch: async () => jsonResponse(SUMMARY) });
+  try {
+    ok.apply();
+    ok.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await ok.window.fetch(url);
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 20)); // 等 clone().json() 的异步缓存投递
+    const puts = ok.parentMessages.filter((m: any) => m.kind === 'cacheSummaryPut');
+    assert.equal(puts.length, 1, '成功 summary 应写入缓存');
+    assert.equal(puts[0].key, 's1:7');
+    assert.deepEqual(puts[0].payload, SUMMARY);
+  } finally {
+    rmSync(ok.outDir, { recursive: true, force: true });
+  }
+
+  // ② Host 重启后 404 + 有缓存 → 合成 200，让卡片重新渲染
+  const miss = loadBridge({
+    fetch: async () => jsonResponse({}, 404),
+    summaryCache: (key) => (key === 's1:7' ? SUMMARY : undefined),
+  });
+  try {
+    miss.apply();
+    miss.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await miss.window.fetch(url);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), SUMMARY);
+  } finally {
+    rmSync(miss.outDir, { recursive: true, force: true });
+  }
+
+  // ③ 404 且无缓存 → 保持 404（不改变 DSH 原有行为）
+  const bare = loadBridge({ fetch: async () => jsonResponse({}, 404) });
+  try {
+    bare.apply();
+    bare.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await bare.window.fetch(url);
+    assert.equal(res.status, 404);
+  } finally {
+    rmSync(bare.outDir, { recursive: true, force: true });
   }
 });

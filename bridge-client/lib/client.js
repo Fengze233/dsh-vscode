@@ -624,6 +624,15 @@ window.__ModuleLoader__.load({
         }
         return;
       }
+      // 「本轮改动」清单缓存回执：resolve 等待中的 summary 读取（无缓存时 payload 缺省）
+      if (d.kind === "cacheSummaryAck" && typeof d.requestId === "string") {
+        const pending = summaryCachePending.get(d.requestId);
+        if (pending) {
+          summaryCachePending.delete(d.requestId);
+          pending(d.payload === undefined ? null : d.payload);
+        }
+        return;
+      }
     }
 
 
@@ -804,13 +813,94 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // —— 「本轮改动」卡片持久化 ——
+    // 卡片清单来自 GET api/changes.summary，由 Host 用「内存记录 + tmpdir 快照」按需服务，
+    // 进程重启 / Session 释放后一律 404（DSH 官方设计），于是卡片在下次打开会话时消失。
+    // 在 VS Code 面板里由扩展宿主（globalState）保留成功响应：重启后同一坐标 404 时回放缓存，
+    // 卡片就能像 Copilot 的历史改动一样保留。只是清单（文件/行数），不缓存 diff 内容。
+    const summaryCachePending = new Map(); // requestId -> resolve(payload|null)
+    let summaryCacheCounter = 0;
+
+    /** 只认 GET api/changes.summary?sessionId=…&seq=…，返回缓存键 */
+    function changesSummaryCoords(input) {
+      let url;
+      try {
+        url = new URL(resolveFetchUrl(input), window.location.href);
+      } catch {
+        return null;
+      }
+      if (!url.pathname.endsWith("/api/changes.summary")) return null;
+      const sessionId = url.searchParams.get("sessionId") || "";
+      const seq = url.searchParams.get("seq") || "";
+      if (sessionId === "" || !/^\d+$/.test(seq)) return null;
+      return { key: sessionId + ":" + seq };
+    }
+
+    /** 向扩展宿主取缓存；超时/无缓存解析为 null（不阻塞页面原有的 404 路径） */
+    function cacheSummaryGet(key) {
+      const requestId = "chgc-" + (++summaryCacheCounter) + "-" + Date.now();
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          summaryCachePending.delete(requestId);
+          resolve(null);
+        }, 3000);
+        summaryCachePending.set(requestId, (payload) => {
+          clearTimeout(timer);
+          summaryCachePending.delete(requestId);
+          resolve(payload);
+        });
+        parent.postMessage({ kind: "cacheSummaryGet", key, requestId }, "*");
+      });
+    }
+
+    /** 缓存成功响应（清单很小；由扩展宿主做容量/过期清理） */
+    function cacheSummaryPut(key, payload) {
+      try {
+        parent.postMessage({ kind: "cacheSummaryPut", key, payload }, "*");
+      } catch {
+        /* 父页面不可达（普通浏览器）：放弃缓存，不影响页面本身 */
+      }
+    }
+
+    function cachedSummaryResponse(payload) {
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
     // 拦截 prompt RPC：发送含图内容被「模型不支持图像输入」拒绝时，把图片落盘为文件、
     // 以「原文 + 图片地址」重发，并用重发成功响应顶替被拒响应返回给 DSH——
     // 用户视角：图片照常发出、模型正常回答，全程无感知，不再弹"不支持图像输入"报错。
     function interceptPromptFetch() {
       const origFetch = window.fetch.bind(window);
       window.fetch = async (input, init) => {
-        const res = await origFetch(input, init);
+        const summary = bridgeToken === "" ? null : changesSummaryCoords(input);
+        const isGet = !init || init.method === undefined || String(init.method).toUpperCase() === "GET";
+        let res;
+        try {
+          res = await origFetch(input, init);
+        } catch (err) {
+          // 网络层失败也尝试回放缓存（重启后 Host 短暂不可达时卡片不至于闪没）
+          if (summary !== null && isGet) {
+            const cached = await cacheSummaryGet(summary.key);
+            if (cached !== null) return cachedSummaryResponse(cached);
+          }
+          throw err;
+        }
+        if (summary !== null && isGet) {
+          if (res.ok) {
+            // 成功响应缓存一份；clone 读取不影响调用方拿到的响应
+            const clone = res.clone();
+            void clone.json().then((value) => {
+              if (value !== null && typeof value === "object") cacheSummaryPut(summary.key, value);
+            }).catch(() => {});
+          } else {
+            // Host 已经不认这次 summary（重启/会话释放）：用缓存合成 200 响应
+            const cached = await cacheSummaryGet(summary.key);
+            if (cached !== null) return cachedSummaryResponse(cached);
+          }
+        }
         try {
           if (!imageFallbackEnabled || bridgeToken === "") return res;
           if (!init || init.method !== "POST" || typeof init.body !== "string" || init.body === "") return res;

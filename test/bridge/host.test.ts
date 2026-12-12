@@ -123,6 +123,45 @@ test('handleBridgeMessage bridgeOpenDiff：diff 打开抛错时提示，不冒�
   assert.ok(warnings[0].includes('vscode.diff failed'), `提示应含错误摘要，实际：${warnings[0]}`);
 });
 
+test('handleBridgeMessage bridgeCacheSummaryPut：把 summary 写进宿主清单缓存', async () => {
+  // 「本轮改动」清单：页面成功拿到 summary 后交给扩展持久化（重启后回放）
+  const saved: Array<[string, unknown]> = [];
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryPut', key: 's1:7', payload: { turn: 1 } }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    saveCachedSummary: async (k, p) => { saved.push([k, p]); },
+  });
+  assert.deepEqual(saved, [['s1:7', { turn: 1 }]]);
+});
+
+test('handleBridgeMessage bridgeCacheSummaryGet：有缓存回执 payload，无缓存只回执', async () => {
+  const replies: unknown[] = [];
+  const deps = {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    reply: async (m: unknown) => { replies.push(m); },
+    loadCachedSummary: async (k: string) => (k === 's1:7' ? { turn: 1, files: [] } : undefined),
+  };
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryGet', key: 's1:7', requestId: 'r1' }, deps);
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryGet', key: 's1:9', requestId: 'r2' }, deps);
+  assert.equal(replies.length, 2);
+  assert.deepEqual(replies[0], { type: 'bridgeCacheSummaryAck', requestId: 'r1', payload: { turn: 1, files: [] } });
+  assert.deepEqual(replies[1], { type: 'bridgeCacheSummaryAck', requestId: 'r2' });
+});
+
+test('handleBridgeMessage bridgeCacheSummaryGet：未注入缓存依赖也立即回执（bridge 不必等 3s 超时）', async () => {
+  const replies: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryGet', key: 's1:7', requestId: 'r1' }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    reply: async (m: unknown) => { replies.push(m); },
+  });
+  assert.deepEqual(replies, [{ type: 'bridgeCacheSummaryAck', requestId: 'r1' }]);
+});
+
 test('handleBridgeMessage openFile 打开失败时提示用户', async () => {
   // 假 openTextDocument 抛错 → 应调用 showWarning，文案含解析后的路径与错误摘要，且不抛未处理异常
   const warnings: string[] = [];

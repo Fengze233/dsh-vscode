@@ -54,6 +54,14 @@ export interface PanelProviderUiOpts {
    * before 是基线文本（git HEAD，新增文件为空串）；缺省时回退为直接打开文件。
    */
   openDiff?: (args: { path: string; before: string; title: string }) => Thenable<void>;
+  /**
+   * 「本轮改动」清单缓存（扩展宿主持久化）：DSH 重启后 Host 不再提供 summary，
+   * 用这里缓存的清单回放，会话历史里的改动卡片才能保留（v0.6.0）。
+   */
+  changesSummaryCache?: {
+    get(key: string): unknown | undefined;
+    put(key: string, payload: unknown): Thenable<void>;
+  };
 }
 
 export class DshPanelProvider implements vscode.WebviewViewProvider {
@@ -325,6 +333,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeOpenDiff':
       case 'bridgeSaveImage':
       case 'bridgeDeleteImages':
+      case 'bridgeCacheSummaryPut':
+      case 'bridgeCacheSummaryGet':
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
         void handleBridgeMessage(msg, this.bridgeDeps());
         break;
@@ -398,6 +408,13 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       ...(this.ui.openDiff === undefined ? {} : {
         openDiff: async (args: { path: string; before: string; name: string }) => {
           await this.ui.openDiff!({ path: args.path, before: args.before, title: t('diff.title', { name: args.name }) });
+        },
+      }),
+      // 「本轮改动」清单缓存：扩展宿主持久化，DSH 重启后回放（历史保留）
+      ...(this.ui.changesSummaryCache === undefined ? {} : {
+        loadCachedSummary: async (key: string) => this.ui.changesSummaryCache!.get(key),
+        saveCachedSummary: async (key: string, payload: unknown) => {
+          await this.ui.changesSummaryCache!.put(key, payload);
         },
       }),
       // 回执：由顶层握手脚本转发回 iframe（saveImageAck / deleteImagesAck）。

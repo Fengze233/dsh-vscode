@@ -33,7 +33,13 @@ export type PanelMessage =
   /** 需要登录引导页：用户粘贴外部启动的 DSH 启动网址后提交（扩展校验并兑换会话） */
   | { type: 'authSubmitLaunchUrl'; url: string }
   /** 麦克风提示被用户关掉：扩展侧持久化，之后不再渲染（真机反馈：不要每次弹） */
-  | { type: 'dismissMicHint' };
+  | { type: 'dismissMicHint' }
+  /** 「本轮改动」清单缓存：页面把成功的 summary 响应交给扩展保存（重启后回放） */
+  | { type: 'bridgeCacheSummaryPut'; key: string; payload: unknown }
+  /** 「本轮改动」清单缓存：页面请求回放（扩展查到则回 ack，payload 缺省 = 无缓存） */
+  | { type: 'bridgeCacheSummaryGet'; key: string; requestId: string }
+  /** 「本轮改动」清单缓存回执（扩展 → 页面） */
+  | { type: 'bridgeCacheSummaryAck'; requestId: string; payload?: unknown };
 
 /** 渲染上下文 */
 export interface PageCtx {
@@ -218,6 +224,15 @@ if (iframeEl) {
       iframeEl.contentWindow.postMessage({ kind: 'deleteImagesAck', requestId: d.requestId, ok: d.ok }, '*');
       return;
     }
+    // 「本轮改动」清单缓存回执：转发给 iframe，resolve 等待中的 summary 回放请求
+    if (d && d.type === 'bridgeCacheSummaryAck' && typeof d.requestId === 'string') {
+      iframeEl.contentWindow.postMessage({
+        kind: 'cacheSummaryAck',
+        requestId: d.requestId,
+        ...(d.payload === undefined ? {} : { payload: d.payload }),
+      }, '*');
+      return;
+    }
     // 插入文件引用：转发给 iframe，由桥接把已格式化的 @引用 写进 DSH 输入框。
     // 同时转发旧字段 paths：页面里可能还跑着升级前的旧桥接（DSH 服务未重启），它只认 paths。
     if (d && d.type === 'bridgeInsertMentions' && Array.isArray(d.mentions)) {
@@ -273,6 +288,16 @@ if (iframeEl) {
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
       });
+      return;
+    }
+    // 「本轮改动」清单缓存：成功响应交给扩展保存；Host 重启后 404 时向扩展要回放
+    if (d && d.kind === 'cacheSummaryPut' && typeof d.key === 'string'
+      && d.payload !== null && typeof d.payload === 'object') {
+      vscode.postMessage({ type: 'bridgeCacheSummaryPut', key: d.key, payload: d.payload });
+      return;
+    }
+    if (d && d.kind === 'cacheSummaryGet' && typeof d.key === 'string' && typeof d.requestId === 'string') {
+      vscode.postMessage({ type: 'bridgeCacheSummaryGet', key: d.key, requestId: d.requestId });
       return;
     }
     // 复制文本：转发给扩展 → vscode.env.clipboard.writeText（跨源 iframe 原生剪贴板 API 被 VS Code 拦截）
