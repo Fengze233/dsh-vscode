@@ -117,6 +117,36 @@ test('handleBridgeMessage openFile 调用打开文档', async () => {
   assert.deepEqual(opened, ['/proj/src/main.ts']);
 });
 
+test('handleBridgeMessage openFile：1-based 行号随打开一起透传（按名兜底也保留）', async () => {
+  // read 工具行的目标行号：直接打开与「按文件名兜底」两条路径都必须把 location 传下去
+  const calls: Array<{ target: unknown; location: unknown }> = [];
+  const deps = {
+    openExternal: async () => true,
+    openTextDocument: async (target: unknown, location?: unknown) => { calls.push({ target, location }); },
+    showWarning: () => {},
+    workspaceRoot: '/proj',
+    exists: async () => true,
+  };
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'src/main.ts', cwd: '/proj', line: 42 }, deps);
+  assert.deepEqual(calls[0], { target: '/proj/src/main.ts', location: { line: 42 } });
+  // 带结束行（区间高亮）
+  calls.length = 0;
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'src/main.ts', cwd: '/proj', line: 7, endLine: 9 }, deps);
+  assert.deepEqual(calls[0].location, { line: 7, endLine: 9 });
+  // 非法行号（0/负数）按「不定位」处理，仍正常打开
+  calls.length = 0;
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'src/main.ts', cwd: '/proj', line: 0 }, deps);
+  assert.equal(calls[0].location, undefined);
+  // 原路径不存在 → 按文件名兜底，location 不能丢
+  calls.length = 0;
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'main.ts', cwd: '/gone', line: 12 }, {
+    ...deps,
+    exists: async () => false,
+    findFilesByName: async () => ['/proj/src/main.ts'],
+  });
+  assert.deepEqual(calls[0], { target: '/proj/src/main.ts', location: { line: 12 } });
+});
+
 test('handleBridgeMessage bridgeOpenDiff：git HEAD 基线 + 当前文本 → 打开 VS Code diff', async () => {
   // 「本轮改动」卡片：readGitOriginal 给基线，readFileText 给改后侧，交给 openDiff（扩展侧 vscode.diff）
   const opened: unknown[] = [];

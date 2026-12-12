@@ -11,6 +11,12 @@
 - **工具行里的文件链接在 VS Code 打开**：chat 处理过程 / trajectory 行的文件链接
   （`ToolRow` 的 `fileLink` / `fileTargetLink` 按钮）原先走 DSH 自己的文件预览，现在纳入
   `FILE_ENTRY_SELECTOR` 统一转发 `openFile`，与点 markdown 文件名 / 交付卡片一致。
+- **工具行文件链接跳到目标行（v0.5.2-test3）**：`read` 等工具行记录的目标行号只存在于 DSH 的
+  React 点击闭包（`filePathLine`）里，按钮文本/`title` 只有路径，所以之前点击只会打开文件并
+  停在第一行。现在桥接沿 React fiber 只读地取回 ToolRow 的 `filePath`/`filePathLine`，
+  `openFile` 消息携带 1-based `line`（区间时带 `endLine`），扩展侧用 `vscode.open` 的
+  `TextDocumentShowOptions.selection` 定位并滚动到该行；取不到 fiber 时回退原来的属性解析，
+  点击行为不变。输出通道同时记录 `[bridge] openFile … · 行 N` 便于核对。
 - **桥接点击诊断可自证（v0.5.2-test2）**：外链、文件入口、改动卡片的每次点击判定（命中哪个
   分支、解析出的绝对路径、是否放行给 DSH）都会写进「DSH」输出通道；`openExternal` 返回
   `false`（系统没有该协议的处理程序，如未安装邮件客户端）时弹出可见提示，不再出现「点了
@@ -28,7 +34,7 @@
 
 ### 测试
 
-测试用例共 373 个；本地验证 370 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
+测试用例共 376 个；本地验证 373 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
 需要可写 DSH_HOME 的真实 dsh 集成用例 2 个）。
 
 ## [0.5.1] - 2026-11-28

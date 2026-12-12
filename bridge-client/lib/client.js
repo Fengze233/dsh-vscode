@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     // —— 握手状态 ——
     let bridgeToken = ""; // 父页面下发的握手 token；未握手前为空，不激活任何拦截
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "0.5.2-test2";
+    const BRIDGE_VERSION = "0.5.2-test3";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -484,8 +484,10 @@ window.__ModuleLoader__.load({
       parent.postMessage(build(filePath, sessionCwd, cwdMiss), "*");
     }
 
-    function postOpenFile(filePath) {
-      postPathMessage(filePath, buildOpenFileMessage);
+    // line 为 1-based 行号（DSH 工具行记录的目标行，见 readToolRowLocation）：
+    // 有行号时扩展侧打开文件并选中该行，没有就停在第一行（旧行为）
+    function postOpenFile(filePath, line) {
+      postPathMessage(filePath, (p, cwd, miss) => buildOpenFileMessage(p, cwd, miss, line));
     }
 
     function postOpenDiff(filePath) {
@@ -540,12 +542,17 @@ window.__ModuleLoader__.load({
         // classList.contains('fileMention')，见 issue #22）。
         const btn = target.closest(FILE_ENTRY_SELECTOR);
         if (btn) {
-          const path = resolveFileEntryPath(btn);
-          diagClick("file-entry " + (path === null || path === "" ? "未解析到路径，放行给 DSH" : path));
+          // 工具行的目标行号只存在于 React props 里（点击闭包），属性上没有：
+          // 先读 fiber 拿到「路径+行号」，读不到再退回属性解析（不丢原来能开的文件）
+          const located = readToolRowLocation(btn);
+          const path = located !== null ? located.path : resolveFileEntryPath(btn);
+          const line = located !== null ? located.line : undefined;
+          diagClick("file-entry " + (path === null || path === "" ? "未解析到路径，放行给 DSH"
+            : line === undefined ? path : path + ":" + line));
           if (path !== null && path !== "") {
             e.preventDefault();
             e.stopPropagation();
-            postOpenFile(path);
+            postOpenFile(path, line);
             return;
           }
         }

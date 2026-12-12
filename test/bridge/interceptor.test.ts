@@ -768,6 +768,22 @@ test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 �
     const opened = b.parentMessages.filter((m: any) => m.kind === 'openFile');
     assert.equal(opened.length, 1);
     assert.equal(opened[0].path, 'src/a.ts');
+    assert.equal(opened[0].line, undefined, '没有行号时不应臆造 line');
+
+    // read 行：目标行号在 React props（frame 点击闭包）里，DOM 属性上读不到——
+    // 经 __reactFiber$ 向上取 ToolRow 的 filePath/filePathLine，必须把行号一起转发，
+    // 否则真机表现就是「文件开了但停在第一行」
+    const readButton: any = {
+      textContent: 'README.md',
+      getAttribute: () => null,
+      closest: (sel: string) => (sel === 'a' ? null : readButton),
+      __reactFiber$t1: { memoizedProps: { filePath: 'README.md', filePathLine: 363 }, return: null },
+    };
+    b.emitDoc('click', { target: readButton, preventDefault: () => {}, stopPropagation: () => {} });
+    const withLine = b.parentMessages.filter((m: any) => m.kind === 'openFile');
+    assert.equal(withLine.length, 2);
+    assert.equal(withLine[1].path, 'README.md');
+    assert.equal(withLine[1].line, 363, 'read 行的行号必须随 openFile 一起转发');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }

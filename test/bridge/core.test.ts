@@ -7,6 +7,7 @@ import {
   buildOpenExternalMessage,
   buildOpenDiffMessage,
   buildOpenFileMessage,
+  readToolRowLocation,
   cwdMissReason,
   resolveSessionCwd,
   buildSyncWorkspaceAck,
@@ -263,6 +264,36 @@ test('buildReadTextMessage / buildReadTextAck 构造剪贴板读取消息', () =
   // 读取失败：不带 text 字段
   assert.deepEqual(buildReadTextAck('req-2', false), { kind: 'readTextAck', requestId: 'req-2', ok: false });
   assert.deepEqual(buildReadTextAck('req-3', true, ''), { kind: 'readTextAck', requestId: 'req-3', ok: false });
+});
+
+test('buildOpenFileMessage：携带 1-based 行号，非法行号一律丢弃', () => {
+  assert.deepEqual(buildOpenFileMessage('/abs/a.ts', '/proj', undefined, 42),
+    { kind: 'openFile', path: '/abs/a.ts', cwd: '/proj', line: 42 });
+  assert.deepEqual(buildOpenFileMessage('a.ts', undefined, undefined, 7, 9),
+    { kind: 'openFile', path: 'a.ts', line: 7, endLine: 9 });
+  // 0 / 负数 / NaN / 小数都不是有效行号：不能拼进消息，否则扩展侧会算出非法 Range
+  for (const bad of [0, -3, Number.NaN, 1.5]) {
+    assert.deepEqual(buildOpenFileMessage('a.ts', '/proj', undefined, bad as number),
+      { kind: 'openFile', path: 'a.ts', cwd: '/proj' });
+  }
+  // endLine 小于 line 时视为无效，只保留 line
+  assert.deepEqual(buildOpenFileMessage('a.ts', '/proj', undefined, 5, 2),
+    { kind: 'openFile', path: 'a.ts', cwd: '/proj', line: 5 });
+});
+
+test('readToolRowLocation：沿 React fiber 向上读 ToolRow 的 filePath/filePathLine', () => {
+  // 行号只存在于 React props（ToolRow 的点击闭包）里，DOM 属性上没有：
+  // 沿 fiber.return 找到第一个带 filePath 的组件即可
+  const toolRow = { memoizedProps: { filePath: '/ws/src/a.ts', filePathLine: 42 }, return: null };
+  assert.deepEqual(readToolRowLocation({ __reactFiber$abc: { memoizedProps: {}, return: toolRow } }),
+    { path: '/ws/src/a.ts', line: 42 });
+  // 非 read 行没有 filePathLine：只返回路径（保持原来的「打开文件首行」）
+  assert.deepEqual(readToolRowLocation({ __reactFiber$def: { memoizedProps: { filePath: 'b.md' }, return: null } }),
+    { path: 'b.md' });
+  // 非 React 元素 / 没有 filePath / 结构异常 → null，调用方回退属性解析
+  assert.equal(readToolRowLocation({}), null);
+  assert.equal(readToolRowLocation(null), null);
+  assert.equal(readToolRowLocation({ __reactFiber$x: { memoizedProps: { onOpenFile: () => {} }, return: null } }), null);
 });
 
 test('buildOpenFileMessage：无 cwd 时携带诊断原因，有 cwd 时不带', () => {

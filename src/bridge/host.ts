@@ -158,12 +158,23 @@ export async function cleanupStaleImageCaches(
  */
 export type FileTarget = string | { fsPath?: string; toString(): string };
 
+/**
+ * 打开文件时要定位到的位置（1-based 行号，与 DSH 的 filePathLine 同口径）。
+ * 只有 read 类工具行/详情条目会带行号；其余文件链接没有行号，保持打开文件首行。
+ */
+export interface OpenLocation {
+  /** 起始行（1-based） */
+  line?: number;
+  /** 结束行（1-based，可省略 = 只定位起始行） */
+  endLine?: number;
+}
+
 /** 桥接消息处理依赖（生产接 vscode API，测试注入假实现） */
 export interface BridgeMessageDeps {
   /** 打开外部链接（生产接 vscode.env.openExternal，返回是否成功） */
   openExternal(url: string): Thenable<boolean>;
   /** 打开文本文档/文件（生产接 vscode.open；接受路径字符串或 findFilesByName 返回的句柄） */
-  openTextDocument(target: FileTarget): Thenable<void>;
+  openTextDocument(target: FileTarget, location?: OpenLocation): Thenable<void>;
   /** 弹用户可见提示（生产接 vscode.window.showWarningMessage，测试注入假实现以断言） */
   showWarning(msg: string): void;
   /** 工作区根目录（相对路径解析的兜底基准，生产由扩展入口注入） */
@@ -221,7 +232,7 @@ function displayTarget(target: FileTarget): string {
  * @param joinedPath 按 cwd/工作区根拼接后的绝对路径（仅用于「找不到」的提示文案）
  * @param deps 桥接依赖（findFilesByName 的返回值原样交给 openTextDocument）
  */
-async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeMessageDeps): Promise<void> {
+async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeMessageDeps, location?: OpenLocation): Promise<void> {
   const name = basename(rawPath);
   let hits: FileTarget[] = [];
   if (name !== '' && deps.workspaceRoot !== undefined && deps.findFilesByName !== undefined) {
@@ -234,7 +245,7 @@ async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeM
   }
   if (hits.length === 1) {
     try {
-      await deps.openTextDocument(hits[0]);
+      await deps.openTextDocument(hits[0], location);
     } catch (err) {
       deps.showWarning(`无法打开文件：${displayTarget(hits[0])}（${errSummary(err)}）`);
     }
@@ -345,18 +356,23 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
   }
   if (msg.type === 'bridgeOpenFile') {
     const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    // 1-based 行号从页面（ToolRow 的 filePathLine）透传过来；只认正整数，其余按「不定位」处理
+    const location: OpenLocation | undefined = typeof msg.line === 'number' && Number.isInteger(msg.line) && msg.line > 0
+      ? { line: msg.line, ...(typeof msg.endLine === 'number' && Number.isInteger(msg.endLine) && msg.endLine > 0 ? { endLine: msg.endLine } : {}) }
+      : undefined;
+    deps.log?.(`[bridge] openFile ${msg.path}${location === undefined ? '' : ` · 行 ${location.line}`}`);
     // 顺序很关键（issue #43）：先判原路径是否真实存在，存在就照旧打开——绝不能先按名字搜，
     // 否则会话 cwd 里的真文件会被工作区里另一个同名文件顶掉。只有确实不存在时才退化为按名查找。
     if (r.kind === 'abs' && deps.exists !== undefined && deps.findFilesByName !== undefined) {
       if (!(await deps.exists(r.path))) {
-        await openByFileName(msg.path, r.path, deps);
+        await openByFileName(msg.path, r.path, deps, location);
         return;
       }
     }
     if (r.kind === 'abs') {
       try {
         // 打开文档可能因文件不存在/无权限等失败，捕获后给用户可见反馈而非未处理拒绝
-        await deps.openTextDocument(r.path);
+        await deps.openTextDocument(r.path, location);
       } catch (err) {
         // 文案内联固定提示（本模块纯逻辑，直接断言，与 Task 7 的 i18n 无关）
         deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);

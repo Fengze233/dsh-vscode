@@ -355,10 +355,19 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       // 点图片/PDF 会抛「File seems to be binary and cannot be opened as text」（issue #33）。
       // vscode.open 由 VS Code 自选编辑器：文本→文本编辑器、图片→图片预览、PDF→内建 PDF 预览、
       // 未知二进制→占位页（提示而非报错）。依赖契约仍为 Thenable<void>，故不返回其执行结果。
-      openTextDocument: async (p) => {
+      openTextDocument: async (p, location) => {
         // p 可能是绝对路径字符串，也可能是 findFilesByName 返回的 Uri（虚拟工作区必须保留 scheme）
         const target = typeof p === 'string' ? vscode.Uri.file(p) : (p as vscode.Uri);
-        await vscode.commands.executeCommand('vscode.open', target, { preview: false });
+        // 行号定位：DSH 的 read 工具行记录 1-based 行号，转成 0-based Range 交给 vscode.open 的
+        // TextDocumentShowOptions.selection —— 文本编辑器会滚动并把光标放到该行；图片/PDF 等
+        // 编辑器忽略 selection，行为与不带行号时一致
+        const options: vscode.TextDocumentShowOptions = { preview: false };
+        if (location !== undefined && location.line !== undefined) {
+          const start = Math.max(0, location.line - 1);
+          const end = location.endLine === undefined ? start : Math.max(start, location.endLine - 1);
+          options.selection = new vscode.Range(start, 0, end, 0);
+        }
+        await vscode.commands.executeCommand('vscode.open', target, options);
       },
       // 用户提示统一走 vscode.window.showWarningMessage（host 层不 import vscode，保持纯逻辑可单测）
       showWarning: (m) => void vscode.window.showWarningMessage(m),

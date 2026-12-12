@@ -44,6 +44,9 @@ test('buildBridgeClient 内联产物语法合法且不含 export/占位符残留
     assert.ok(!code.includes('/*__CORE_INLINE__*/'), '产物不应残留占位符');
     // ④ 不含 export 前缀残留（去 export 正则应生效）
     assert.ok(!/^export\s+/m.test(code), '产物不应残留行首 export 前缀');
+    // ⑤ `$'` 序列原样保留（回归：String.replace 的替换串会把 `$'` 展开成「匹配后文本」，
+    //    core.js 里 '__reactFiber$' 这类字面量曾因此把产物改坏）
+    assert.ok(code.includes("'__reactFiber$'"), '产物应保留 __reactFiber$ 字面量');
     // 顺带验证复制出的 package.json 与 index.js 存在（outDir 应为完整可安装包）
     assert.ok(existsSync(join(outDir, 'package.json')), '应复制出 package.json');
     assert.ok(existsSync(join(outDir, 'lib', 'index.js')), '应复制出 lib/index.js');

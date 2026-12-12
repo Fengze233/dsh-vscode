@@ -14,7 +14,7 @@ export type PanelMessage =
   | { type: 'copyUrl' }
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
-  | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
+  | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string; line?: number; endLine?: number }
   /** 「本轮改动」卡片：用 VS Code diff 打开（扩展侧以 git HEAD 为基线，非 git 工作区回退打开文件） */
   | { type: 'bridgeOpenDiff'; path: string; cwd?: string; missReason?: string }
   | { type: 'bridgeCopyText'; text: string; requestId: string }
@@ -264,12 +264,15 @@ if (iframeEl) {
       vscode.postMessage({ type: 'bridgeLog', text: d.text.slice(0, 300) });
       return;
     }
-    // 打开文件：转发给扩展 → showTextDocument（携带可选 cwd）
+    // 打开文件：转发给扩展 → showTextDocument（携带可选 cwd 与 1-based 行号）
     if (d && d.kind === 'openFile' && typeof d.path === 'string') {
       vscode.postMessage({
         type: 'bridgeOpenFile', path: d.path,
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
+        // 行号只接受正整数：页面侧是 React props 里读出来的，异常值丢弃而不是让 host 拼出非法 Range
+        ...(Number.isInteger(d.line) && d.line > 0 ? { line: d.line } : {}),
+        ...(Number.isInteger(d.endLine) && d.endLine > 0 ? { endLine: d.endLine } : {}),
       });
       return;
     }

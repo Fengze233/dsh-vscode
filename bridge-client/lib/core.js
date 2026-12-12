@@ -49,10 +49,18 @@ export function buildOpenExternalMessage(url) {
   return { kind: 'openExternal', url };
 }
 
-// 构造"打开文件"消息（cwd 为会话工作目录，可选；无 cwd 时改为携带诊断字段）
-export function buildOpenFileMessage(path, cwd, missReason) {
-  if (cwd !== undefined) return { kind: 'openFile', path, cwd };
-  return missReason === undefined ? { kind: 'openFile', path } : { kind: 'openFile', path, missReason };
+// 构造"打开文件"消息（cwd 为会话工作目录，可选；无 cwd 时改为携带诊断字段；
+// line/endLine 为 1-based 行号，来自 DSH 工具行的 filePathLine——见 readToolRowLocation）
+export function buildOpenFileMessage(path, cwd, missReason, line, endLine) {
+  const msg = cwd !== undefined
+    ? { kind: 'openFile', path, cwd }
+    : missReason === undefined ? { kind: 'openFile', path } : { kind: 'openFile', path, missReason };
+  // 只接受有效正整数：NaN/0/负数一律当作「没有行号」，避免扩展侧算出非法 Range
+  if (Number.isInteger(line) && line > 0) {
+    msg.line = line;
+    if (Number.isInteger(endLine) && endLine >= line) msg.endLine = endLine;
+  }
+  return msg;
 }
 
 // 构造"用 VS Code diff 打开改动"消息（cwd 为会话工作目录，可选）。
@@ -218,6 +226,43 @@ export function resolveFileEntryPath(btn) {
   // 无引号：仅当整串仍像单个路径时才采用（排除「queued a.ts, b.ts」这类多文件摘要）
   if (label.includes('\n') || /\s/.test(label) || label.includes(' ')) return null;
   return label;
+}
+
+/**
+ * 从被点击的「工具行文件链接」读取 DSH 记录的目标位置（路径 + 1-based 行号）。
+ *
+ * 为什么不能从 DOM 读行号：DSH 的 ToolRow 把行号放在 React 的点击闭包里
+ * （`onOpenFile(path, { line: filePathLine })`），按钮的 text/title/aria-* 里只有路径，
+ * 所以只靠属性解析会丢掉行号——真机表现就是「文件开了，但停在第一行」。
+ * 这里只读地沿 React fiber 向上找带 `filePath` 的 ToolRow 组件，读它的 `filePathLine`：
+ *   - fiber 结构或属性名变了就返回 null，调用方回退到原有属性解析（绝不影响点击）；
+ *   - 只在 props.filePath 是字符串时接受，避免把别的组件的同名字段当成目标。
+ *
+ * @param el 被点击的元素（需要带 React 私有的 `__reactFiber$…` 键）
+ * @returns `{ path, line? }`；取不到时 null
+ */
+export function readToolRowLocation(el) {
+  try {
+    if (el === null || el === undefined || typeof el !== 'object') return null;
+    const fiberKey = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+    if (fiberKey === undefined) return null;
+    let fiber = el[fiberKey];
+    // 深度上限防脏数据成环；ToolRow 的 fiber 通常在 10 层以内
+    for (let depth = 0; fiber !== null && fiber !== undefined && depth < 40; depth += 1) {
+      const props = fiber.memoizedProps;
+      if (props !== null && typeof props === 'object' && typeof props.filePath === 'string' && props.filePath !== '') {
+        const line = props.filePathLine;
+        return typeof line === 'number' && Number.isInteger(line) && line > 0
+          ? { path: props.filePath, line }
+          : { path: props.filePath };
+      }
+      fiber = fiber.return;
+    }
+    return null;
+  } catch {
+    // React 内部结构不是稳定 API：任何异常都按「读不到」处理，点击继续走原有逻辑
+    return null;
+  }
 }
 
 /**

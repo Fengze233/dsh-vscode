@@ -13,12 +13,17 @@ export function anchorClickAction(url: string): 'open' | 'block' | 'ignore';
 /** 构造"打开外链"消息 */
 export function buildOpenExternalMessage(url: string): { kind: 'openExternal'; url: string };
 
-/** 构造"打开文件"消息（cwd 为会话工作目录，可选；无 cwd 时可携带 missReason 诊断） */
+/**
+ * 构造"打开文件"消息（cwd 为会话工作目录，可选；无 cwd 时可携带 missReason 诊断）。
+ * line/endLine 为 1-based 行号（来自 DSH 工具行的 filePathLine），非法值会被丢弃。
+ */
 export function buildOpenFileMessage(
   path: string,
   cwd: string | undefined,
   missReason?: string,
-): { kind: 'openFile'; path: string; cwd?: string; missReason?: string };
+  line?: number,
+  endLine?: number,
+): { kind: 'openFile'; path: string; cwd?: string; missReason?: string; line?: number; endLine?: number };
 
 /** 构造"用 VS Code diff 打开改动"消息（与 openFile 同形；扩展侧以 git HEAD 为基线） */
 export function buildOpenDiffMessage(
@@ -60,6 +65,12 @@ export const FILE_ENTRY_SELECTOR: string;
 
 /** 从被点击的文件入口按钮解析要转发的路径（title 优先；aria-label 仅作兜底）；无法判断返回 null */
 export function resolveFileEntryPath(btn: unknown): string | null;
+
+/**
+ * 从工具行文件链接的 React fiber 上读「路径 + 1-based 行号」：
+ * 行号只在 ToolRow 的点击闭包里（DOM 属性没有），读不到返回 null，调用方回退属性解析。
+ */
+export function readToolRowLocation(el: unknown): { path: string; line?: number } | null;
 
 /**
  * 从「本轮改动」卡片（ChangedFiles）的按钮解析文件路径：

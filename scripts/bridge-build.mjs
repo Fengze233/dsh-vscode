@@ -36,7 +36,10 @@ export function buildBridgeClient(opts) {
   const outLib = join(outDir, 'lib');
   mkdirSync(outLib, { recursive: true });
   const outClient = join(outLib, 'client.js');
-  writeFileSync(outClient, client.replace(CORE_INLINE_MARKER, coreInlined));
+  // 用函数式替换：core.js 里出现 `$'`、`$&` 这类序列时（例如字符串 '__reactFiber$'），
+  // 直接以字符串作替换值会把 `$'` 展开成「匹配位置之后的文本」，把源码改坏；
+  // 返回原串的函数形式不做任何 $ 展开。
+  writeFileSync(outClient, client.replace(CORE_INLINE_MARKER, () => coreInlined));
   // 把包根的 package.json、lib/index.js 复制到 outDir，使 outDir 成为完整可安装的包。
   // 包根目录由 coreSource 推导（coreSource 位于 <包根>/lib/core.js）。
   const pkgRoot = dirname(dirname(coreSource));
