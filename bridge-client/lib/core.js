@@ -145,6 +145,21 @@ export const FILE_ENTRY_SELECTOR = [
 const FILE_ENTRY_EXCLUDE_SELECTOR = '[aria-haspopup]';
 
 /**
+ * 会修改文件的工具行（DSH 的 file-mutation toolview 注册的就是这三个）。
+ * 点这些工具行里的文件链接应打开 VS Code diff（基线 git HEAD），而不是只打开文件；
+ * read / search 等只读工具保持「打开文件」。
+ */
+export const FILE_MUTATION_TOOLS = ['write', 'edit', 'apply_patch'];
+
+/**
+ * 工具名是否属于「修改文件」类（纯字符串判断，便于单测）。
+ * @param name ToolRow 的 `data-tool` 属性（wire 工具名）
+ */
+export function isFileMutationTool(name) {
+  return typeof name === 'string' && FILE_MUTATION_TOOLS.indexOf(name) >= 0;
+}
+
+/**
  * 从按钮的标签文案里抽取被引号包裹的路径。
  * 实测 DSH 的 aria-label 形如「打开 docs/progress.md」「在侧边栏预览 `a/b.md`」——
  * 路径一定带反引号或引号包裹，按「引号内的内容」提取即可，无需依赖本地化前缀。

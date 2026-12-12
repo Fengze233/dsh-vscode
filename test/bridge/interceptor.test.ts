@@ -674,25 +674,71 @@ test('issue：点击「本轮改动」（ChangedFiles）文件行 → 用 VS Cod
   }
 });
 
-test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 → 用 VS Code 打开文件', async () => {
+test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 → 只读工具用 VS Code 打开文件', async () => {
   const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
   try {
     b.apply();
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
     // ToolRow 的文件链接：<div data-tool="read"><button class="fileLink_xxx">src/a.ts</button></div>
     // 路径就是按钮文案（DSH 已按 cwd 相对化；扩展侧再按会话 cwd 拼绝对路径）
-    const button: any = {
-      textContent: 'src/a.ts',
-      getAttribute: () => null,
-      closest: (sel: string) => (sel === 'a' ? null : button),
+    const clickFileLink = (tool: string) => {
+      let prevented = false;
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? tool : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          return button; // FILE_ENTRY_SELECTOR 里的 fileLink 按钮
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
     };
-    let prevented = false;
-    b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+    const messages = (kind: string) => b.parentMessages.filter((m: any) => m.kind === kind);
 
-    assert.equal(prevented, true, '工具行文件链接必须 preventDefault');
-    const opened = b.parentMessages.filter((m: any) => m.kind === 'openFile');
-    assert.equal(opened.length, 1);
-    assert.equal(opened[0].path, 'src/a.ts');
+    // read 等只读工具：打开文件（不弹 diff）
+    assert.equal(clickFileLink('read'), true, '工具行文件链接必须 preventDefault');
+    assert.equal(messages('openFile').length, 1);
+    assert.equal(messages('openFile')[0].path, 'src/a.ts');
+    assert.equal(messages('openDiff').length, 0);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击修改类工具行（write/edit/apply_patch）的文件链接 → 打开 VS Code diff', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const clickFileLink = (tool: string) => {
+      let prevented = false;
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? tool : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          return button;
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const diffs = () => b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+
+    assert.equal(clickFileLink('write'), true, 'write 行文件链接必须 preventDefault');
+    assert.equal(diffs().length, 1);
+    assert.equal(diffs()[0].path, 'src/a.ts');
+    assert.equal(b.parentMessages.filter((m: any) => m.kind === 'openFile').length, 0, '修改类工具不应只打开文件');
+
+    // edit / apply_patch 同理
+    clickFileLink('edit');
+    clickFileLink('apply_patch');
+    assert.equal(diffs().length, 3);
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }

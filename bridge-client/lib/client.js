@@ -522,7 +522,14 @@ window.__ModuleLoader__.load({
           if (path !== null && path !== "") {
             e.preventDefault();
             e.stopPropagation();
-            postOpenFile(path);
+            // 工具行（write / edit / apply_patch）里的文件链接：打开 VS Code diff（基线 git HEAD），
+            // 与「本轮改动」卡片一致；read / search 等只读工具保持「直接打开文件」。
+            const toolRow = target.closest("[data-tool]");
+            const toolName = toolRow !== null && toolRow !== undefined && typeof toolRow.getAttribute === "function"
+              ? toolRow.getAttribute("data-tool")
+              : "";
+            if (isFileMutationTool(toolName)) postOpenDiff(path);
+            else postOpenFile(path);
             return;
           }
         }

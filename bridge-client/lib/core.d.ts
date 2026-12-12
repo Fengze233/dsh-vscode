@@ -55,6 +55,12 @@ export const FILE_ENTRY_SELECTOR: string;
 /** 从被点击的文件入口按钮解析要转发的路径（title 优先；aria-label 仅作兜底）；无法判断返回 null */
 export function resolveFileEntryPath(btn: unknown): string | null;
 
+/** 修改文件的工具名（write / edit / apply_patch）：工具行文件链接应打开 VS Code diff */
+export const FILE_MUTATION_TOOLS: readonly string[];
+
+/** 工具名是否属于「修改文件」类（点击打开 diff 而不是打开文件） */
+export function isFileMutationTool(name: unknown): boolean;
+
 /**
  * 从「本轮改动」卡片（ChangedFiles）的按钮解析文件路径：
  * 读 aria-describedby 指向的隐藏 span 文本；取不到返回 null（多文件卡头保持 DSH 行为）。

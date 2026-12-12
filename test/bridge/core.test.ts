@@ -21,6 +21,7 @@ import {
   FILE_ENTRY_SELECTOR,
   resolveFileEntryPath,
   resolveChangedFilePath,
+  isFileMutationTool,
   workspaceBootstrapRoot,
   workspaceListsReady,
   buildWorkspaceBootstrapAck,
@@ -49,6 +50,19 @@ test('FILE_ENTRY_SELECTOR 覆盖三类文件入口', () => {
   // 工具行（chat 处理过程 / trajectory）的文件链接：hashed 类名 + 归属到 data-tool 行
   assert.ok(FILE_ENTRY_SELECTOR.includes('[data-tool] button[class*="fileLink"]'));
   assert.ok(FILE_ENTRY_SELECTOR.includes('[data-tool] button[class*="fileTargetLink"]'));
+});
+
+test('isFileMutationTool：write/edit/apply_patch 打开 diff，其余工具打开文件', () => {
+  // 与 DSH file-mutation toolview 注册的三个工具保持一致
+  assert.equal(isFileMutationTool('write'), true);
+  assert.equal(isFileMutationTool('edit'), true);
+  assert.equal(isFileMutationTool('apply_patch'), true);
+  // 只读工具 / 其它行保持「打开文件」
+  assert.equal(isFileMutationTool('read'), false);
+  assert.equal(isFileMutationTool('search'), false);
+  assert.equal(isFileMutationTool(''), false);
+  assert.equal(isFileMutationTool(null), false);
+  assert.equal(isFileMutationTool(undefined), false);
 });
 
 test('resolveFileEntryPath：title 优先（title 才是路径，aria-label 是动作文案）', () => {
