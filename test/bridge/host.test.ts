@@ -76,6 +76,63 @@ test('handleBridgeMessage openFile 调用打开文档', async () => {
   assert.deepEqual(opened, ['/proj/src/main.ts']);
 });
 
+test('handleBridgeMessage bridgeOpenDiff：git HEAD 基线 + 当前文本 → 打开 VS Code diff', async () => {
+  // 「本轮改动」卡片：readGitOriginal 给基线，readFileText 给改后侧，交给 openDiff（扩展侧 vscode.diff）
+  const opened: unknown[] = [];
+  let warned = 0;
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/src/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async (p) => { opened.push(p); },
+    showWarning: () => { warned += 1; },
+    readFileText: async () => 'after\n',
+    readGitOriginal: async () => 'before\n',
+    openDiff: async (args) => { opened.push(args); },
+  });
+  assert.equal(warned, 0);
+  assert.deepEqual(opened, [{ path: '/ws/src/a.ts', before: 'before\n', name: 'a.ts' }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：非 git 工作区（readGitOriginal 为 null）回退打开文件', async () => {
+  // 不在 git 工作区 / 读不到文本：必须继续走「直接打开文件」，不能让点击变哑
+  const opened: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async (p) => { opened.push(p); },
+    showWarning: () => {},
+    readFileText: async () => 'x',
+    readGitOriginal: async () => null,
+    openDiff: async () => { throw new Error('should not open diff'); },
+  });
+  assert.deepEqual(opened, ['/ws/a.ts']);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：相对路径无基准时给出可执行提示', async () => {
+  // 与 bridgeOpenFile 同口径：说明缺哪个基准、怎么解决，而不是静默无反应
+  const warnings: string[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: 'src/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: (m) => { warnings.push(m); },
+  });
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('src/a.ts'), `提示应含路径，实际：${warnings[0]}`);
+  assert.ok(warnings[0].includes('未打开文件夹'), `提示应说明缺哪个基准，实际：${warnings[0]}`);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：diff 打开抛错时提示，不冒未处理异常', async () => {
+  const warnings: string[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: (m) => { warnings.push(m); },
+    readFileText: async () => 'x',
+    readGitOriginal: async () => 'y',
+    openDiff: async () => { throw new Error('vscode.diff failed'); },
+  });
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('vscode.diff failed'), `提示应含错误摘要，实际：${warnings[0]}`);
+});
+
 test('handleBridgeMessage openFile 打开失败时提示用户', async () => {
   // 假 openTextDocument 抛错 → 应调用 showWarning，文案含解析后的路径与错误摘要，且不抛未处理异常
   const warnings: string[] = [];

@@ -22,6 +22,8 @@ const messages = {
     'panel.stop': 'Stop Service',
     'panel.copyUrl': 'Copy URL',
     'panel.showLogs': 'Show Logs',
+    // VS Code diff 编辑器标题（「本轮改动」卡片：基线 git HEAD）
+    'diff.title': '{name} (DSH changes)',
     // 需要登录引导页（DSH ≥0.1.2 浏览器鉴权，非扩展启动的服务）
     'panel.authTitle': 'DSH requires browser sign-in',
     'panel.authExplain':
@@ -95,6 +97,8 @@ const messages = {
     'panel.stop': '停止服务',
     'panel.copyUrl': '复制网址',
     'panel.showLogs': '查看日志',
+    // VS Code diff 编辑器标题（「本轮改动」卡片：基线 git HEAD）
+    'diff.title': '{name}（DSH 改动）',
     // 需要登录引导页（DSH ≥0.1.2 浏览器鉴权，非扩展启动的服务）
     'panel.authTitle': 'DSH 需要浏览器登录',
     'panel.authExplain':

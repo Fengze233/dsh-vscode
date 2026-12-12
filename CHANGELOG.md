@@ -1,5 +1,17 @@
 ## [Unreleased]
 
+### 新增
+
+- **「本轮改动」卡片用 VS Code 原生 diff 打开**：会话里的 `Edited N files` 卡片（DSH 的
+  `ChangedFiles`）原先点击文件行/单文件卡头会打开 DSH 内置的右侧 review 面板。现在改为用
+  VS Code 的 diff 编辑器打开：基线取 git `HEAD` 版本（新增文件为空白），改后侧直接用磁盘上的
+  文件；非 git 工作区 / 二进制文件回退为直接打开文件。文件路径取自按钮 `aria-describedby`
+  指向的隐藏 span（DSH 0.2.2-rc.5 产物实证）。多文件卡头没有 `aria-describedby`（打开的是整轮
+  review），保持 DSH 行为。
+- **工具行里的文件链接在 VS Code 打开**：chat 处理过程 / trajectory 行的文件链接
+  （`ToolRow` 的 `fileLink` / `fileTargetLink` 按钮）原先走 DSH 自己的文件预览，现在纳入
+  `FILE_ENTRY_SELECTOR` 统一转发 `openFile`，与点 markdown 文件名 / 交付卡片一致。
+
 ### 修复
 
 - **点击会话里的邮箱地址（`mailto:`）后整个面板空白（0.5.1 反馈）**：DSH 前端只给 http(s)
@@ -12,7 +24,7 @@
 
 ### 测试
 
-测试用例共 362 个；本地验证 359 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
+测试用例共 370 个；本地验证 367 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
 需要可写 DSH_HOME 的真实 dsh 集成用例 2 个）。
 
 ## [0.5.1] - 2026-11-28

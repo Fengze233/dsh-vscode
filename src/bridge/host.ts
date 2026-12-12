@@ -178,6 +178,12 @@ export interface BridgeMessageDeps {
   rmFile?: (path: string) => Thenable<void>;
   /** 回执消息投递（生产接 webview.postMessage）——v0.3.0 saveImage/deleteImages 回执 */
   reply?: (msg: PanelMessage) => Thenable<void>;
+  /** 读取文件当前文本（UTF-8）；不存在/二进制/不可读返回 null —— v0.6.0「在 VS Code 里看改动」用 */
+  readFileText?: (path: string) => Thenable<string | null>;
+  /** 读取文件在 git HEAD 中的版本：null=不是 git 工作区；''=未跟踪（按新增文件处理）—— 同上 */
+  readGitOriginal?: (path: string) => Thenable<string | null>;
+  /** 用 VS Code 原生 diff 打开改动（after 由 workspaceRoot/path 指向的文件提供）—— 同上 */
+  openDiff?: (args: { path: string; before: string; name: string }) => Thenable<void>;
 }
 
 /**
@@ -268,6 +274,43 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
         deps.showWarning(`无法打开链接：${msg.url}（${errSummary(err)}）`);
       }
     }
+    return;
+  }
+  if (msg.type === 'bridgeOpenDiff') {
+    // 「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 = git HEAD）。
+    // 不是 git 工作区 / 读不到文本时回退成直接打开文件，绝不让点击变哑。
+    const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    if (r.kind === 'abs' && deps.readFileText !== undefined && deps.readGitOriginal !== undefined && deps.openDiff !== undefined) {
+      let original: string | null;
+      let current: string | null;
+      try {
+        original = await deps.readGitOriginal(r.path);
+        current = await deps.readFileText(r.path);
+      } catch {
+        original = null;
+        current = null;
+      }
+      if (original !== null && current !== null) {
+        try {
+          await deps.openDiff({ path: r.path, before: original, name: basename(r.path) });
+        } catch (err) {
+          deps.showWarning(`无法生成差异视图：${r.path}（${errSummary(err)}）`);
+        }
+        return;
+      }
+    }
+    if (r.kind === 'abs') {
+      try {
+        await deps.openTextDocument(r.path);
+      } catch (err) {
+        deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);
+      }
+      return;
+    }
+    // 相对路径没有基准：把「缺哪个基准」与出路一起说清楚（与 bridgeOpenFile 同口径）
+    const reason = msg.missReason !== undefined ? `，会话目录不可用（${msg.missReason}）` : '';
+    const base = deps.workspaceRoot === undefined ? '未打开文件夹' : `工作区根 ${deps.workspaceRoot}`;
+    deps.showWarning(`无法解析路径：${msg.path}（${base}${reason}）——请改用绝对路径，或在 VS Code 中打开该文件所在文件夹`);
     return;
   }
   if (msg.type === 'bridgeOpenFile') {

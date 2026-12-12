@@ -55,6 +55,14 @@ export function buildOpenFileMessage(path, cwd, missReason) {
   return missReason === undefined ? { kind: 'openFile', path } : { kind: 'openFile', path, missReason };
 }
 
+// 构造"用 VS Code diff 打开改动"消息（cwd 为会话工作目录，可选）。
+// 与 openFile 同形；扩展侧用「git HEAD 基线 vs 当前文件」打开 VS Code 原生 diff，
+// 不是 git 工作区时回退成直接打开文件。
+export function buildOpenDiffMessage(path, cwd, missReason) {
+  if (cwd !== undefined) return { kind: 'openDiff', path, cwd };
+  return missReason === undefined ? { kind: 'openDiff', path } : { kind: 'openDiff', path, missReason };
+}
+
 /**
  * 诊断「为什么没拿到会话 cwd」：把几种情形区分开，让扩展侧的提示能直接指出原因，
  * 用户一次反馈即可定位（否则只能看到笼统的「无法解析路径」）。
@@ -155,6 +163,11 @@ export const FILE_ENTRY_SELECTOR = [
   'button[class*="fileMention"]',
   '[data-produced-files-row] button[title]',
   '[data-presented-file] button[title]',
+  // 工具行（chat 处理过程 / trajectory）里的文件链接：ToolRow 渲染成
+  // `<button class="fileLink_…">`（单文件摘要）或 `<button class="fileTargetLink_…">`
+  // （补丁行里的多文件），文案即相对 cwd 的显示路径；不加这条时点击落到 DSH 自己的预览。
+  '[data-tool] button[class*="fileLink"]',
+  '[data-tool] button[class*="fileTargetLink"]',
 ].join(', ');
 
 /** 需要排除的文件入口候选：宿主原生菜单触发器（如 present 卡片的「更多」按钮） */
@@ -205,6 +218,40 @@ export function resolveFileEntryPath(btn) {
   // 无引号：仅当整串仍像单个路径时才采用（排除「queued a.ts, b.ts」这类多文件摘要）
   if (label.includes('\n') || /\s/.test(label) || label.includes(' ')) return null;
   return label;
+}
+
+/**
+ * 从「本轮改动」卡片（DSH 的 `ChangedFiles`，标题形如 “Edited N files”）的按钮解析文件路径。
+ *
+ * 背景（DSH 0.2.2-rc.5 产物实证）：该卡片的文件行与单文件卡头都是 `<button>`，点击由 DSH
+ * 自己打开右侧 review 面板（diff 视图）；文件绝对路径并不在按钮属性里，而是放在按钮
+ * `aria-describedby` 指向的隐藏 `<span>` 文本里：
+ *   `<div data-changed-files> … <button aria-describedby="p0">…</button><span id="p0" hidden>/abs/path</span>`
+ * VS Code 里我们希望点它直接打开文件，所以要按 id 把路径取回来。
+ *
+ * 取不到就返回 null（多文件卡头没有 `aria-describedby`：它打开的是整轮 review、
+ * 不是单个文件，保持 DSH 自己的行为；折叠开关同理）。
+ *
+ * @param btn 形如按钮的元素（只要求 getAttribute）
+ * @param getById id → 元素的查找函数（浏览器传 document.getElementById，单测传桩）
+ * @returns 文件路径；无法判断时返回 null
+ */
+export function resolveChangedFilePath(btn, getById) {
+  if (btn === null || btn === undefined || typeof btn.getAttribute !== 'function') return null;
+  const described = btn.getAttribute('aria-describedby');
+  if (typeof described !== 'string' || described.trim() === '') return null;
+  for (const id of described.trim().split(/\s+/)) {
+    if (id === '') continue;
+    let el = null;
+    try {
+      el = typeof getById === 'function' ? getById(id) : null;
+    } catch {
+      el = null;
+    }
+    const text = el !== null && el !== undefined && typeof el.textContent === 'string' ? el.textContent.trim() : '';
+    if (text !== '') return text;
+  }
+  return null;
 }
 
 // 构造"工作区同步回执"消息（bridgeAck，path 可选；version 为桥接包版本，供扩展侧日志识别代码版本）
