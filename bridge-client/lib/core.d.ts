@@ -20,12 +20,40 @@ export function buildOpenFileMessage(
   missReason?: string,
 ): { kind: 'openFile'; path: string; cwd?: string; missReason?: string };
 
-/** 构造"用 VS Code diff 打开改动"消息（与 openFile 同形；扩展侧以 git HEAD 为基线） */
+/** 构造"用 VS Code diff 打开改动"消息（与 openFile 同形；可选 diff = DSH 的 turn 快照比较） */
 export function buildOpenDiffMessage(
   path: string,
   cwd: string | undefined,
   missReason?: string,
-): { kind: 'openDiff'; path: string; cwd?: string; missReason?: string };
+  diff?: BridgeTextDiff,
+): { kind: 'openDiff'; path: string; cwd?: string; missReason?: string; diff?: BridgeTextDiff };
+
+/** DSH `/api/changes.diff` 的文本比较（before/after 为「该侧是否存在」） */
+export interface BridgeDiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+export interface BridgeTextDiff {
+  kind: 'text';
+  path?: string;
+  display?: string;
+  before: boolean;
+  after: boolean;
+  coarse: boolean;
+  hunks: BridgeDiffHunk[];
+}
+
+/** 路径统一成 `/` 分隔；相对路径按 cwd 拼绝对（返回空串表示无意义输入） */
+export function resolveWorkspacePath(path: string, cwd: string | undefined): string;
+
+/** 两个工作区路径是否同一个（Windows 盘符路径大小写不敏感） */
+export function sameWorkspacePath(a: string, b: string): boolean;
+
+/** 校验 DSH 的文本比较形状 */
+export function isTextChangesDiff(value: unknown): value is BridgeTextDiff;
 
 /** 诊断未取到会话 cwd 的原因（no-ctx / no-sessions-api / no-session-id / session-not-in-list / session-has-no-cwd / probe-failed） */
 export function cwdMissReason(ctx: unknown, sessionId: unknown): string;

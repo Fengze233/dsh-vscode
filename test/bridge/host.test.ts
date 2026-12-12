@@ -106,6 +106,63 @@ test('handleBridgeMessage bridgeOpenDiff：非 git 工作区（readGitOriginal �
   assert.deepEqual(opened, ['/ws/a.ts']);
 });
 
+test('handleBridgeMessage bridgeOpenDiff：带 DSH turn 快照时按 hunk 还原两侧文本（不依赖 git）', async () => {
+  const opened: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: '/ws/a.ts',
+    diff: {
+      kind: 'text', before: true, after: true, coarse: false,
+      hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+    },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => { throw new Error('should not open file'); },
+    showWarning: () => {},
+    readFileText: async () => 'a\nc\n',
+    readGitOriginal: async () => { throw new Error('git should not be used'); },
+    openDiff: async (args) => { opened.push(args); },
+  });
+  assert.deepEqual(opened, [{ path: '/ws/a.ts', before: 'a\nb\n', after: 'a\nc\n', name: 'a.ts' }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：本轮新增文件 → 改前为空、改后为当前内容', async () => {
+  const opened: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: '/ws/new.ts',
+    diff: {
+      kind: 'text', before: false, after: true, coarse: false,
+      hunks: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: ['+x'] }],
+    },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => 'x\n',
+    openDiff: async (args) => { opened.push(args); },
+  });
+  assert.deepEqual(opened, [{ path: '/ws/new.ts', before: '', after: 'x\n', name: 'new.ts' }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：快照 hunk 与磁盘对不上时退回 git 基线', async () => {
+  const opened: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: '/ws/a.ts',
+    diff: {
+      kind: 'text', before: true, after: true, coarse: false,
+      hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+    },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => 'a\nzzz\n',
+    readGitOriginal: async () => 'g\n',
+    openDiff: async (args) => { opened.push(args); },
+  });
+  // 退回 git：before = HEAD，after 缺省（由真实文件提供）
+  assert.deepEqual(opened, [{ path: '/ws/a.ts', before: 'g\n', name: 'a.ts' }]);
+});
+
 test('handleBridgeMessage bridgeOpenDiff：相对 git HEAD 无改动时不打开空 diff，改为打开文件并提示', async () => {
   // 改动已提交时 git HEAD 与磁盘一致：空 diff 没有信息量，用户会以为「没效果」
   const opened: unknown[] = [];

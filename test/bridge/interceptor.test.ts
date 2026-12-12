@@ -134,6 +134,8 @@ function loadBridge(opts: {
     // 浏览器原生 URL 在 vm 新上下文里不是内建全局：协议白名单（http/https/mailto）
     // 与「本轮改动」清单的 URL 解析都要用到 new URL(...)
     URL: globalThis.URL,
+    // turn 快照 diff 的查询串用 URLSearchParams 构造，vm 沙箱同样不是内建全局
+    URLSearchParams: globalThis.URLSearchParams,
     setTimeout,
     clearTimeout,
     // —— 撤销/重做测试用 DOM 桩 ——
@@ -699,6 +701,7 @@ test('issue：点击「本轮改动」（ChangedFiles）文件行 → 用 VS Cod
 
     // 文件行：阻止 DSH 打开 review，改为转发 openDiff（扩展侧用 git HEAD 基线开 VS Code diff）
     assert.equal(clickRow({ 'aria-describedby': 'path-p0' }), true, '文件行必须 preventDefault');
+    await new Promise((r) => setTimeout(r, 20)); // openChangedEntry 是先查 turn 快照的异步链路
     assert.equal(opened('openDiff').length, 1);
     assert.equal(opened('openDiff')[0].path, '/ws/src/a.ts');
     assert.equal(opened('openFile').length, 0, '不应再退回普通打开');
@@ -770,6 +773,7 @@ test('issue：点击修改类工具行（write/edit/apply_patch）的文件链�
     const diffs = () => b.parentMessages.filter((m: any) => m.kind === 'openDiff');
 
     assert.equal(clickFileLink('write'), true, 'write 行文件链接必须 preventDefault');
+    await new Promise((r) => setTimeout(r, 20)); // openChangedEntry 是先查 turn 快照的异步链路
     assert.equal(diffs().length, 1);
     assert.equal(diffs()[0].path, 'src/a.ts');
     assert.equal(b.parentMessages.filter((m: any) => m.kind === 'openFile').length, 0, '修改类工具不应只打开文件');
@@ -777,6 +781,7 @@ test('issue：点击修改类工具行（write/edit/apply_patch）的文件链�
     // edit / apply_patch 同理
     clickFileLink('edit');
     clickFileLink('apply_patch');
+    await new Promise((r) => setTimeout(r, 20));
     assert.equal(diffs().length, 3);
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
@@ -830,5 +835,93 @@ test('「本轮改动」清单：成功响应写入缓存；重启后 404 用缓
     assert.equal(res.status, 404);
   } finally {
     rmSync(bare.outDir, { recursive: true, force: true });
+  }
+});
+
+test('「本轮改动」turn 快照：点击修改类工具行 → 取 /api/changes.diff 并转发带 hunk 的 openDiff', async () => {
+  const SUMMARY = {
+    turn: 1, total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const DIFF = {
+    kind: 'text', path: 'src/a.ts', display: 'src/a.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+  };
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      if (url.includes('/api/changes.diff')) return jsonResponse(DIFF);
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // 卡片挂载时会拉 summary：记录坐标（sessionId + seq + 文件清单）
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 20));
+
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'write' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        return button;
+      },
+    };
+    let prevented = false;
+    b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(prevented, true);
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1, '应转发带 turn 快照的 openDiff');
+    assert.equal(diffs[0].path, 'src/a.ts');
+    assert.deepEqual(diffs[0].diff, DIFF, 'diff 应原样带上 DSH 的 hunk');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('「本轮改动」turn 快照：diff 请求失败 → 退回不带 diff 的 openDiff（git 基线）', async () => {
+  const SUMMARY = {
+    turn: 1, total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 20));
+
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'write' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
+
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1);
+    assert.equal(diffs[0].diff, undefined, '取不到快照时不应带 diff（扩展退回 git 基线）');
+    assert.equal(diffs[0].path, 'src/a.ts');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
   }
 });

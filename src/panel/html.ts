@@ -4,6 +4,24 @@ import { t as translate, type MsgKey } from '../i18n';
 /** 翻译函数签名（把 i18n.t 传入模板） */
 export type T = (key: MsgKey, vars?: Record<string, string | number>) => string;
 
+/** DSH turn 快照比较的一个 hunk（/api/changes.diff 的 lines 自带 ` ` / `+` / `-` 前缀） */
+export interface BridgeDiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+
+/** DSH 的 turn 快照比较（before/after 是「该侧是否存在」；粗粒度比较也带 hunks） */
+export interface BridgeTextDiff {
+  kind: 'text';
+  before: boolean;
+  after: boolean;
+  coarse: boolean;
+  hunks: BridgeDiffHunk[];
+}
+
 /** 面板内按钮发回扩展的消息类型（含桥接跳转与握手回执三类） */
 export type PanelMessage =
   | { type: 'retry' }
@@ -15,8 +33,8 @@ export type PanelMessage =
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
   | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
-  /** 「本轮改动」卡片：用 VS Code diff 打开（扩展侧以 git HEAD 为基线，非 git 工作区回退打开文件） */
-  | { type: 'bridgeOpenDiff'; path: string; cwd?: string; missReason?: string }
+  /** 「本轮改动」/ 修改类工具行：用 VS Code diff 打开（优先用 DSH 的 turn 快照，退回 git HEAD） */
+  | { type: 'bridgeOpenDiff'; path: string; cwd?: string; missReason?: string; diff?: BridgeTextDiff }
   | { type: 'bridgeCopyText'; text: string; requestId: string }
   | { type: 'bridgeReadText'; requestId: string }
   | { type: 'bridgeReadTextAck'; requestId: string; ok: boolean; text?: string }
@@ -281,12 +299,13 @@ if (iframeEl) {
       });
       return;
     }
-    // 打开改动：转发给扩展 → VS Code diff（基线 git HEAD；非 git 工作区回退打开文件）
+    // 打开改动：转发给扩展 → VS Code diff（优先 DSH turn 快照，退回 git HEAD）
     if (d && d.kind === 'openDiff' && typeof d.path === 'string') {
       vscode.postMessage({
         type: 'bridgeOpenDiff', path: d.path,
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
+        ...(d.diff !== null && typeof d.diff === 'object' ? { diff: d.diff } : {}),
       });
       return;
     }

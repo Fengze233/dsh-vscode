@@ -492,6 +492,11 @@ window.__ModuleLoader__.load({
       postPathMessage(filePath, buildOpenDiffMessage);
     }
 
+    /** 带上 DSH 的 turn 快照比较（{before, after, hunks, coarse}）一起转发 */
+    function postOpenDiffWith(filePath, diff) {
+      postPathMessage(filePath, (path, cwd, missReason) => buildOpenDiffMessage(path, cwd, missReason, diff));
+    }
+
     // 按 id 取元素（ChangedFiles 卡片的文件绝对路径放在 aria-describedby 指向的 span 里）；
     // 老测试桩可能没有 getElementById，缺了就当取不到，不能因此让点击变哑。
     function elementById(id) {
@@ -539,7 +544,7 @@ window.__ModuleLoader__.load({
             const toolName = toolRow !== null && toolRow !== undefined && typeof toolRow.getAttribute === "function"
               ? toolRow.getAttribute("data-tool")
               : "";
-            if (isFileMutationTool(toolName)) postOpenDiff(path);
+            if (isFileMutationTool(toolName)) void openChangedEntry(path);
             else postOpenFile(path);
             return;
           }
@@ -554,7 +559,7 @@ window.__ModuleLoader__.load({
           if (changedPath !== null && changedPath !== "") {
             e.preventDefault();
             e.stopPropagation();
-            postOpenDiff(changedPath);
+            void openChangedEntry(changedPath);
             return;
           }
         }
@@ -838,8 +843,13 @@ window.__ModuleLoader__.load({
     // 卡片就能像 Copilot 的历史改动一样保留。只是清单（文件/行数），不缓存 diff 内容。
     const summaryCachePending = new Map(); // requestId -> resolve(payload|null)
     let summaryCacheCounter = 0;
+    // 最近拿到的 summary 清单（内存，只服务当前页面）：点击时用来定位文件 index，
+    // 再向 Host 取 DSH 的 turn 快照 diff（/api/changes.diff），把「本轮改了什么」原样搬进 VS Code。
+    const recentSummaries = new Map(); // sessionId -> [{ seq, files }]（最新在前，最多 20 条）
+    const MAX_RECENT_SUMMARIES = 20;
+    const MAX_TURN_DIFF_LINES = 20000;
 
-    /** 只认 GET api/changes.summary?sessionId=…&seq=…，返回缓存键 */
+    /** 只认 GET api/changes.summary?sessionId=…&seq=…，返回缓存键与坐标 */
     function changesSummaryCoords(input) {
       let url;
       try {
@@ -851,7 +861,73 @@ window.__ModuleLoader__.load({
       const sessionId = url.searchParams.get("sessionId") || "";
       const seq = url.searchParams.get("seq") || "";
       if (sessionId === "" || !/^\d+$/.test(seq)) return null;
-      return { key: sessionId + ":" + seq };
+      return { key: sessionId + ":" + seq, sessionId, seq: Number(seq) };
+    }
+
+    /** 记住一份成功拿到的清单（内存，仅当前页面用） */
+    function rememberChangesSummary(sessionId, seq, summary) {
+      if (typeof sessionId !== "string" || sessionId === "" || !Array.isArray(summary && summary.files)) return;
+      let records = recentSummaries.get(sessionId);
+      if (records === undefined) {
+        records = [];
+        recentSummaries.set(sessionId, records);
+      }
+      const at = records.findIndex((record) => record.seq === seq);
+      const entry = { seq, files: summary.files };
+      if (at >= 0) records[at] = entry;
+      else records.unshift(entry);
+      if (records.length > MAX_RECENT_SUMMARIES) records.length = MAX_RECENT_SUMMARIES;
+    }
+
+    /** 取一份 DSH 的 turn 快照比较；取不到/形状不对/过大都返回 null（调用方退回 git 基线） */
+    async function fetchChangesDiff(sessionId, seq, index) {
+      try {
+        const base = typeof document.baseURI === "string" && document.baseURI !== "" ? document.baseURI : window.location.href;
+        const query = new URLSearchParams({ sessionId, seq: String(seq), index: String(index) }).toString();
+        const url = new URL("api/changes.diff?" + query, base).toString();
+        const res = await window.fetch(url);
+        if (!res.ok) return null;
+        const value = await res.json();
+        if (!isTextChangesDiff(value)) return null;
+        let lines = 0;
+        for (const hunk of value.hunks) lines += hunk.lines.length;
+        if (lines > MAX_TURN_DIFF_LINES) return null;
+        return value;
+      } catch {
+        return null;
+      }
+    }
+
+    /** 按点击的文件路径在当前会话最近几轮清单里定位坐标，再取 turn 快照比较 */
+    async function loadTurnDiff(filePath) {
+      const sessionId = lastSeenSessionId;
+      if (sessionId === "") return null;
+      const records = recentSummaries.get(sessionId);
+      if (records === undefined || records.length === 0) return null;
+      let cwd;
+      try {
+        cwd = resolveSessionCwd(dshCtx, sessionId);
+      } catch {
+        cwd = undefined;
+      }
+      const wanted = resolveWorkspacePath(filePath, cwd);
+      for (const record of records) {
+        for (let index = 0; index < record.files.length; index += 1) {
+          const file = record.files[index];
+          if (file === null || typeof file !== "object") continue;
+          if (!sameWorkspacePath(resolveWorkspacePath(file.path, cwd), wanted)) continue;
+          const diff = await fetchChangesDiff(sessionId, record.seq, index);
+          if (diff !== null) return diff;
+        }
+      }
+      return null;
+    }
+
+    /** 先试 DSH 的 turn 快照（忠实反映卡片里的 +N -M，即使改动已提交），拿不到再退回 git 基线 */
+    async function openChangedEntry(filePath) {
+      const diff = await loadTurnDiff(filePath);
+      if (diff !== null) postOpenDiffWith(filePath, diff);
+      else postOpenDiff(filePath);
     }
 
     /** 向扩展宿主取缓存；超时/无缓存解析为 null（不阻塞页面原有的 404 路径） */
@@ -911,7 +987,12 @@ window.__ModuleLoader__.load({
             // 成功响应缓存一份；clone 读取不影响调用方拿到的响应
             const clone = res.clone();
             void clone.json().then((value) => {
-              if (value !== null && typeof value === "object") cacheSummaryPut(summary.key, value);
+              if (value !== null && typeof value === "object") {
+                // 记录当前会话：重开历史会话后可能还没发过 prompt，summary 请求本身就是会话坐标
+                if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
+                cacheSummaryPut(summary.key, value);
+                rememberChangesSummary(summary.sessionId, summary.seq, value);
+              }
             }).catch(() => {});
           } else {
             // Host 已经不认这次 summary（重启/会话释放）：用缓存合成 200 响应

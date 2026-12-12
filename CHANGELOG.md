@@ -2,17 +2,18 @@
 
 ### 新增
 
-- **「本轮改动」卡片用 VS Code 原生 diff 打开**：会话里的 `Edited N files` 卡片（DSH 的
-  `ChangedFiles`）原先点击文件行/单文件卡头会打开 DSH 内置的右侧 review 面板。现在改为用
-  VS Code 的 diff 编辑器打开：基线取 git `HEAD` 版本（新增文件为空白），改后侧直接用磁盘上的
-  文件；非 git 工作区 / 二进制文件回退为直接打开文件，相对 `HEAD` 没有改动（例如已提交）时
-  不打开空 diff，改为打开文件并提示。文件路径取自按钮 `aria-describedby` 指向的隐藏 span
-  （DSH 0.2.2-rc.5 产物实证）。多文件卡头没有 `aria-describedby`（打开的是整轮 review），
-  保持 DSH 行为。
+- **「本轮改动」卡片用 VS Code 原生 diff 打开（DSH turn 快照）**：会话里的 `Edited N files`
+  卡片（DSH 的 `ChangedFiles`）原先点击文件行/单文件卡头会打开 DSH 内置的右侧 review 面板。
+  现在改为用 VS Code 的 diff 编辑器打开，并**优先使用 DSH 的 turn 快照**：桥接在页面里取
+  `/api/changes.diff`（按 summary 清单定位文件 index），扩展侧用「磁盘当前内容 + 反向套用
+  hunk」还原改前侧，忠实反映卡片里的 +N/-M——即使改动已经提交也能看到本轮改了什么。
+  快照取不到 / 对不上 / 二进制时退回 git `HEAD` 基线；相对 `HEAD` 也没有改动时打开文件并提示，
+  不展示空 diff。文件路径取自按钮 `aria-describedby` 指向的隐藏 span（DSH 0.2.2-rc.5 产物
+  实证）。多文件卡头没有 `aria-describedby`（打开的是整轮 review），保持 DSH 行为。
 - **工具行里的文件链接走 VS Code**：chat 处理过程 / trajectory 行的文件链接
   （`ToolRow` 的 `fileLink` / `fileTargetLink` 按钮）原先走 DSH 自己的文件预览，现在纳入
   `FILE_ENTRY_SELECTOR`：`write` / `edit` / `apply_patch` 这些修改类工具行点击打开 **VS Code
-  diff**（基线 git HEAD），`read` / `search` 等只读工具保持直接打开文件。
+  diff**（同样优先 DSH turn 快照），`read` / `search` 等只读工具保持直接打开文件。
 - **「本轮改动」卡片在会话历史里保留**：DSH 的改动清单由 Host 用「内存记录 + tmpdir 快照」
   按需服务，进程重启 / 会话释放后同一坐标一律 404，会话历史里的卡片随之消失（Copilot 的
   改动卡片是会话记录的一部分，所以隔几周重开还在）。现在桥接把页面成功拿到的 summary 存进
@@ -31,7 +32,7 @@
 
 ### 测试
 
-测试用例共 383 个；本地验证 380 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
+测试用例共 396 个；本地验证 393 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
 需要可写 DSH_HOME 的真实 dsh 集成用例 2 个）。
 
 ## [0.5.1] - 2026-11-28
