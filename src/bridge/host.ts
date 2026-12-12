@@ -184,6 +184,14 @@ export interface BridgeMessageDeps {
   readGitOriginal?: (path: string) => Thenable<string | null>;
   /** 用 VS Code 原生 diff 打开改动（after 由 workspaceRoot/path 指向的文件提供）—— 同上 */
   openDiff?: (args: { path: string; before: string; name: string }) => Thenable<void>;
+  /**
+   * 诊断日志（生产接输出通道，测试注入假实现）。
+   *
+   * 为什么要它：桥接的点击兜底逻辑在页面里跑，用户反馈「点了没反应」时，如果扩展侧
+   * 什么都不记，就只能靠开发者工具排查。把「收到什么消息、做了什么判定、结果如何」
+   * 写进输出通道后，一次点击就能在日志里自证是哪一环断的。
+   */
+  log?: (line: string) => void;
 }
 
 /**
@@ -263,22 +271,40 @@ export function resolveBridgePath(raw: string, sessionCwd: string | undefined, w
  * 处理桥接消息：外链打开走协议白名单，文件跳转走路径解析。
  */
 export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessageDeps): Promise<void> {
+  if (msg.type === 'bridgeLog') {
+    // 页面侧点击诊断：原样写进输出通道（前缀区分来源，避免和扩展自己的日志混在一起）
+    deps.log?.(`[page] ${msg.text}`);
+    return;
+  }
   if (msg.type === 'bridgeOpenExternal') {
     // 协议白名单：http/https（系统浏览器）与 mailto（系统邮件客户端）；
     // 与桥接侧白名单双重校验，纵深防御（javascript:/file: 等仍被拒绝）
     if (/^(?:https?|mailto):/i.test(msg.url)) {
+      deps.log?.(`[bridge] openExternal ${msg.url}`);
       try {
-        await deps.openExternal(msg.url);
+        const ok = await deps.openExternal(msg.url);
+        // 系统没有对应处理程序时 openExternal 会静默返回 false：这里必须给用户可见反馈，
+        // 否则「点了没反应」看起来像插件坏了（实测：Windows 上 mailto 关联的应用被卸载时如此）。
+        if (ok === false) {
+          deps.log?.(`[bridge] openExternal 未被系统处理：${msg.url}`);
+          deps.showWarning(`系统没有可以打开该链接的应用：${msg.url}`);
+        } else {
+          deps.log?.('[bridge] openExternal 已交给系统');
+        }
       } catch (err) {
         // 打开外链可能失败（如无默认浏览器/邮件客户端），捕获后给用户可见反馈而非未处理拒绝
+        deps.log?.(`[bridge] openExternal 失败：${errSummary(err)}`);
         deps.showWarning(`无法打开链接：${msg.url}（${errSummary(err)}）`);
       }
+    } else {
+      deps.log?.(`[bridge] openExternal 被白名单拒绝：${msg.url}`);
     }
     return;
   }
   if (msg.type === 'bridgeOpenDiff') {
     // 「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 = git HEAD）。
     // 不是 git 工作区 / 读不到文本时回退成直接打开文件，绝不让点击变哑。
+    deps.log?.(`[bridge] openDiff ${msg.path}`);
     const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
     if (r.kind === 'abs' && deps.readFileText !== undefined && deps.readGitOriginal !== undefined && deps.openDiff !== undefined) {
       let original: string | null;
@@ -293,11 +319,15 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
       if (original !== null && current !== null) {
         try {
           await deps.openDiff({ path: r.path, before: original, name: basename(r.path) });
+          deps.log?.(`[bridge] openDiff 已打开 diff：${r.path}`);
         } catch (err) {
+          deps.log?.(`[bridge] openDiff 打开失败：${errSummary(err)}`);
           deps.showWarning(`无法生成差异视图：${r.path}（${errSummary(err)}）`);
         }
         return;
       }
+      // 回退原因要能区分：不是 git 仓库 / 文件读不出来 / 不是文本，三者排查看点不同
+      deps.log?.(`[bridge] openDiff 回退为直接打开（git 基线=${original === null ? '无' : '有'}，文件文本=${current === null ? '无' : '有'}）`);
     }
     if (r.kind === 'abs') {
       try {

@@ -611,6 +611,54 @@ test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给�
   }
 });
 
+test('issue：点击「本轮改动」卡片（ChangedFiles）→ 转发 openDiff；多文件卡头放行给 DSH', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok' });
+
+    // 模拟 DSH 的真实 DOM 形状：<div data-changed-files><button aria-describedby=…>…</button>
+    // + <span id=… hidden>/abs/path</span>。被点的往往是按钮内部的 span，所以 closest 要能
+    // 从子节点向上找到那个 button；卡片是否被识别取决于该 button 是否带 aria-describedby。
+    const makeButton = (described: string | null) => {
+      const btn: any = {
+        getAttribute: (name: string) => (name === 'aria-describedby' ? described : null),
+        closest: (sel: string) => (sel === '[data-changed-files] button' ? btn : null),
+      };
+      return btn;
+    };
+    const click = (el: any) => {
+      let prevented = false;
+      b.emitDoc('click', { target: el, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const diffs = () => b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+
+    // 单文件卡片：卡头按钮带 aria-describedby，隐藏 span 里是工作区绝对路径（含首尾空白，应被 trim）
+    b.docElements.set(':r1:', { textContent: '  /ws/README.md\n' });
+    assert.equal(click(makeButton(':r1:')), true, '单文件卡头点击必须 preventDefault（改走 VS Code diff）');
+    assert.equal(diffs().length, 1);
+    assert.equal(diffs()[0].path, '/ws/README.md');
+    // 点击诊断必须同时发出：真机「点了没反应」时要能在输出通道里看到这次点击的判定结果
+    assert.ok(
+      b.parentMessages.some((m: any) => m.kind === 'bridgeLog' && String(m.text).includes('changed-files') && String(m.text).includes('/ws/README.md')),
+      '点击改动卡片应发出包含解析路径的诊断日志',
+    );
+
+    // 多文件卡片：每个文件行按钮各有自己的 aria-describedby
+    b.docElements.set(':r2:-0', { textContent: '/ws/a.md' });
+    assert.equal(click(makeButton(':r2:-0')), true, '多文件文件行点击必须 preventDefault');
+    assert.equal(diffs().length, 2);
+    assert.equal(diffs()[1].path, '/ws/a.md');
+
+    // 多文件卡头（无 aria-describedby）：不拦截，保持 DSH 自己的右侧 review 行为
+    assert.equal(click(makeButton(null)), false, '多文件卡头必须放行给 DSH');
+    assert.equal(diffs().length, 2, '放行时不应额外转发 openDiff');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
 test('issue #6：Cmd+Z 撤销 / Cmd+Shift+Z 重做（原生 execCommand 失效时用手动栈兜底）', async () => {
   const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
   const b = loadBridge({ fetch: fakeRealFetch });

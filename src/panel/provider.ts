@@ -36,6 +36,8 @@ export interface PanelProviderUiOpts {
   micHintEnabled?: () => boolean;
   /** 用户点了提示上的关闭：扩展侧负责持久化，之后 refreshPanels() 重渲染即不再出现 */
   onMicHintDismiss?: () => void;
+  /** 诊断日志落点（扩展接输出通道）：桥接消息与页面点击判定都写到这里 */
+  log?: (line: string) => void;
   /**
    * 新开编辑区标签页时是否让 DSH 绑定当前 VS Code 工作区（v0.5.1）。
    *
@@ -325,7 +327,9 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeOpenDiff':
       case 'bridgeSaveImage':
       case 'bridgeDeleteImages':
-        // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
+      case 'bridgeLog':
+        // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层；
+        // bridgeLog 只写诊断日志）
         void handleBridgeMessage(msg, this.bridgeDeps());
         break;
       case 'bridgeAck':
@@ -345,6 +349,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   private bridgeDeps(): Parameters<typeof handleBridgeMessage>[1] {
     return {
       openExternal: (u) => vscode.env.openExternal(vscode.Uri.parse(u)),
+      // 桥接自身与页面侧点击诊断统一写进输出通道：用户反馈「点了没反应」时可在日志里自证
+      log: (line) => this.ui.log?.(line),
       // 用 vscode.open 而不是 window.showTextDocument：后者只能开文本编辑器，
       // 点图片/PDF 会抛「File seems to be binary and cannot be opened as text」（issue #33）。
       // vscode.open 由 VS Code 自选编辑器：文本→文本编辑器、图片→图片预览、PDF→内建 PDF 预览、

@@ -40,6 +40,47 @@ test('handleBridgeMessage 转发 mailto 外链（交给系统邮件客户端，i
   assert.deepEqual(calls, ['mailto:312780179@qq.com']);
 });
 
+test('handleBridgeMessage 记录点击诊断，并在系统未处理链接时提示（v0.5.2-test2）', async () => {
+  const logs: string[] = [];
+  const warnings: string[] = [];
+  const deps = {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: (m: string) => { warnings.push(m); },
+    log: (l: string) => { logs.push(l); },
+  };
+  // 页面侧点击诊断：原样落日志（带 [page] 前缀，便于与扩展自身日志区分）
+  await handleBridgeMessage({ type: 'bridgeLog', text: '[click] a open mailto:x@y.z' }, deps);
+  assert.equal(logs[0], '[page] [click] a open mailto:x@y.z');
+  // openExternal 返回 false（系统没有该协议的处理程序）：必须给可见提示，不能静默
+  await handleBridgeMessage({ type: 'bridgeOpenExternal', url: 'mailto:x@y.z' }, {
+    ...deps,
+    openExternal: async () => false,
+  });
+  assert.ok(warnings.some((w) => w.includes('mailto:x@y.z')), `warnings=${warnings.join('|')}`);
+  // 非白名单协议：记日志但绝不出网
+  let opened = 0;
+  await handleBridgeMessage({ type: 'bridgeOpenExternal', url: 'javascript:alert(1)' }, {
+    ...deps,
+    openExternal: async () => { opened += 1; return true; },
+  });
+  assert.equal(opened, 0);
+});
+
+test('handleBridgeMessage 记录 openDiff 的打开结果（诊断「点击改动卡片无反应」）', async () => {
+  const logs: string[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/p/a.md', cwd: '/p' }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => '# a',
+    readGitOriginal: async () => '',
+    openDiff: async () => {},
+    log: (l) => { logs.push(l); },
+  });
+  assert.ok(logs.some((l) => l.includes('已打开 diff') && l.includes('/p/a.md')), `logs=${logs.join('|')}`);
+});
+
 test('handleBridgeMessage 拒绝危险协议的 openExternal', async () => {
   // javascript: 协议不允许走 openExternal（纵深防御，即使桥接侧已过滤）
   let called = false;

@@ -609,6 +609,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean): PanelProviderUiOpts => ({
     authState: () => authSessionState,
+    // 桥接诊断：外链/改动卡片的点击判定与 openExternal 结果写进输出通道（「DSH: 查看日志」可见）
+    log: (line) => appendLog(line),
     // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
     openDiff: (args) => diffViewer.openDiff(args),
     frameBaseOverride: () =>

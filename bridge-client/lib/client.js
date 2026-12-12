@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     // —— 握手状态 ——
     let bridgeToken = ""; // 父页面下发的握手 token；未握手前为空，不激活任何拦截
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "0.5.2-test1";
+    const BRIDGE_VERSION = "0.5.2-test2";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -499,6 +499,14 @@ window.__ModuleLoader__.load({
       return document.getElementById(id);
     }
 
+    // 点击诊断：把「这次点击桥接怎么判定」同时写进页面控制台与扩展输出通道。
+    // 排查「点了没反应」时不用开开发者工具——日志里能看到是否命中、解析出什么路径、放行给谁。
+    function diagClick(text) {
+      const line = "[click] " + String(text).slice(0, 200);
+      console.log("[dsh-vscode-bridge] " + line);
+      parent.postMessage({ kind: "bridgeLog", text: line }, "*");
+    }
+
     // —— DOM 拦截：外链与文件入口（markdown 文件名 / produced 芯片 / present 卡片 / 本轮改动卡片）点击 → postMessage 转发给父页面（扩展） ——
     function bindLinkInterception() {
       document.addEventListener("click", (e) => {
@@ -511,6 +519,9 @@ window.__ModuleLoader__.load({
         const anchor = target.closest("a");
         if (anchor) {
           const action = anchorClickAction(anchor.href);
+          // 测试桩/老页面可能只给了 href 属性而没有 getAttribute：取诊断信息时不能把点击弄哑
+          const rawHref = typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : anchor.href;
+          diagClick("a " + action + " " + rawHref);
           if (action === "open") {
             e.preventDefault();
             e.stopPropagation();
@@ -530,6 +541,7 @@ window.__ModuleLoader__.load({
         const btn = target.closest(FILE_ENTRY_SELECTOR);
         if (btn) {
           const path = resolveFileEntryPath(btn);
+          diagClick("file-entry " + (path === null || path === "" ? "未解析到路径，放行给 DSH" : path));
           if (path !== null && path !== "") {
             e.preventDefault();
             e.stopPropagation();
@@ -544,11 +556,24 @@ window.__ModuleLoader__.load({
         const changedBtn = target.closest("[data-changed-files] button");
         if (changedBtn) {
           const changedPath = resolveChangedFilePath(changedBtn, elementById);
+          diagClick("changed-files " + (changedPath === null || changedPath === "" ? "未解析到路径（多文件卡头/缺 aria-describedby），放行给 DSH" : changedPath));
           if (changedPath !== null && changedPath !== "") {
             e.preventDefault();
             e.stopPropagation();
             postOpenDiff(changedPath);
             return;
+          }
+        } else if (target.closest("[data-changed-files]")) {
+          // 卡片容器内、但没落在按钮上（点到了卡片空白/统计数字外的装饰元素）：
+          // 这是「点了没反应」最常见的一种，单独记一条，便于区分「没点对位置」与「桥接没命中」
+          diagClick("changed-files 容器内点击未命中 button，放行给 DSH");
+        } else {
+          // 兜底：点到「像链接但不是 <a>」的元素（role=link / 自绘按钮）时也记一条，
+          // 否则邮箱被渲染成纯文本或自定义控件时，日志里看不到任何痕迹，只能猜
+          const linkish = target.closest('[role="link"], [data-href], [href]');
+          if (linkish !== null) {
+            const raw = linkish.getAttribute("href") ?? linkish.getAttribute("data-href");
+            diagClick("未拦截的链接状元素 <" + String(linkish.tagName).toLowerCase() + "> href=" + String(raw ?? "-"));
           }
         }
       }, true); // 捕获阶段：先于 DSH 自身处理器

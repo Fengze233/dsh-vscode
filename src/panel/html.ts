@@ -18,6 +18,8 @@ export type PanelMessage =
   /** 「本轮改动」卡片：用 VS Code diff 打开（扩展侧以 git HEAD 为基线，非 git 工作区回退打开文件） */
   | { type: 'bridgeOpenDiff'; path: string; cwd?: string; missReason?: string }
   | { type: 'bridgeCopyText'; text: string; requestId: string }
+  /** 页面侧点击诊断：写进「DSH」输出通道（长度由页面侧截断，这里再兜一层） */
+  | { type: 'bridgeLog'; text: string }
   | { type: 'bridgeReadText'; requestId: string }
   | { type: 'bridgeReadTextAck'; requestId: string; ok: boolean; text?: string }
   | { type: 'bridgeAck'; ok: boolean; version?: string }
@@ -257,6 +259,11 @@ if (iframeEl) {
     }
     // 打开外链：转发给扩展 → vscode.env.openExternal
     if (d && d.kind === 'openExternal' && typeof d.url === 'string') { vscode.postMessage({ type: 'bridgeOpenExternal', url: d.url }); return; }
+    // 页面侧点击诊断：只接受字符串并截断，避免异常页面把输出通道刷爆
+    if (d && d.kind === 'bridgeLog' && typeof d.text === 'string') {
+      vscode.postMessage({ type: 'bridgeLog', text: d.text.slice(0, 300) });
+      return;
+    }
     // 打开文件：转发给扩展 → showTextDocument（携带可选 cwd）
     if (d && d.kind === 'openFile' && typeof d.path === 'string') {
       vscode.postMessage({
