@@ -34,7 +34,11 @@ const REJECT_BODY = {
 const ACCEPT_BODY = { rpcId: 'orig-1', result: { ok: true, value: { accepted: true } } };
 
 /** 构造并加载桥接工厂，返回可调用的沙箱句柄 */
-function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Response> }) {
+function loadBridge(opts: {
+  fetch: (input: unknown, init: any) => Promise<Response>
+  /** 「本轮改动」清单缓存桩：扩展宿主按 key 返回缓存 payload（undefined = 无缓存） */
+  summaryCache?: (key: string) => unknown
+}) {
   const outDir = join(tmpdir(), 'dsh-bridge-it-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
   // 静默构建（buildBridgeClient 会 console.log 一行，避免污染 node --test 的 TAP 流——
   // 与其它测试并行时可能导致 runner 反序列化失败（Unable to deserialize cloned data））
@@ -56,6 +60,8 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
   const windowListeners: Map<string, Set<(...a: any[]) => void>> = new Map();
   const docListeners: Map<string, Set<(...a: any[]) => void>> = new Map();
   const parentMessages: any[] = [];
+  // document.getElementById 的桩注册表：ChangedFiles 卡片按 id 从隐藏 span 取路径
+  const docElements = new Map<string, any>();
   let loadedPlugin: any = null;
 
   const emitWin = (type: string, data: unknown) => {
@@ -73,6 +79,12 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
         emitWin('message', { kind: 'saveImageAck', requestId: msg.requestId, ok: true, path: '/ws/' + msg.name });
       } else if (msg?.kind === 'deleteImages') {
         emitWin('message', { kind: 'deleteImagesAck', requestId: msg.requestId, ok: true });
+      } else if (msg?.kind === 'cacheSummaryGet' && typeof msg.requestId === 'string') {
+        // 「本轮改动」清单缓存：扩展宿主桩按 key 回放（无缓存时省略 payload）
+        const cached = opts.summaryCache?.(msg.key);
+        emitWin('message', cached === undefined
+          ? { kind: 'cacheSummaryAck', requestId: msg.requestId }
+          : { kind: 'cacheSummaryAck', requestId: msg.requestId, payload: cached });
       }
     },
   };
@@ -90,6 +102,8 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     getSelection() { return null; },
     innerWidth: 1280,
     innerHeight: 800,
+    // 「本轮改动」清单缓存按 location 解析相对 URL（DSH 客户端用 document 相对地址 fetch）
+    location: { href: 'http://127.0.0.1:3080/?token=test' },
     // 测试默认把「模型看完即删」的 TTL 设为 30ms：批次自动快速删除，避免测试结束时残留定时器
     __dshBridgeImageTtlMs: 30,
   };
@@ -98,6 +112,9 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
       (docListeners.get(type) ?? (docListeners.set(type, new Set()).get(type)!)).add(fn);
     },
     activeElement: null,
+    // ChangedFiles 卡片点击：文件绝对路径在 aria-describedby 指向的隐藏 span 里，
+    // 桥接用 document.getElementById 取；测试按 id 注册桩元素。
+    getElementById(id: string) { return docElements.get(id) ?? null; },
     // undo/redo 返回 false：模拟「React 受控输入框原生撤销栈为空」，强制走桥接手动手栈
     execCommand(cmd: string) { return cmd !== 'undo' && cmd !== 'redo'; },
     createElement() { return { textContent: '', style: {}, append() {}, setAttribute() {}, addEventListener() {} }; },
@@ -114,6 +131,9 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     atob: (globalThis as any).atob?.bind(globalThis),
     Response: globalThis.Response,
     fetch: globalThis.fetch,
+    // 浏览器原生 URL 在 vm 新上下文里不是内建全局：协议白名单（http/https/mailto）
+    // 与「本轮改动」清单的 URL 解析都要用到 new URL(...)
+    URL: globalThis.URL,
     setTimeout,
     clearTimeout,
     // —— 撤销/重做测试用 DOM 桩 ——
@@ -153,6 +173,7 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     document: fakeDocument,
     windowListeners,
     docListeners,
+    docElements,
     parentMessages,
     emitWin,
     emitDoc,
@@ -564,6 +585,44 @@ test('Critical 回归：视觉成功路径消费缓存后，同名新图不会�
   }
 });
 
+test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给扩展打开；未白名单协议只阻止导航', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+
+    // 模拟点击 <a>：记录 preventDefault 是否被调用
+    const click = (href: string) => {
+      let prevented = false;
+      const anchor: any = {
+        href,
+        closest: (sel: string) => (sel === 'a' ? anchor : null),
+      };
+      b.emitDoc('click', { target: anchor, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const opened = () => b.parentMessages.filter((m: any) => m.kind === 'openExternal');
+
+    // mailto：必须阻止默认导航，并向上转发 openExternal（绝不留在 iframe 里导航成空白页）
+    assert.equal(click('mailto:312780179@qq.com'), true, 'mailto 必须 preventDefault');
+    assert.equal(opened().length, 1);
+    assert.equal(opened()[0].url, 'mailto:312780179@qq.com');
+
+    // http(s) 行为不变：拦截并转发
+    assert.equal(click('https://example.com/a'), true);
+    assert.equal(opened().length, 2);
+    assert.equal(opened()[1].url, 'https://example.com/a');
+
+    // 未列入白名单的显式协议：只阻止导航，不转发
+    assert.equal(click('tel:10086'), true, 'tel: 必须 preventDefault');
+    assert.equal(click('file:///C:/passwd'), true, 'file: 必须 preventDefault');
+    assert.equal(click('javascript:alert(1)'), true, 'javascript: 必须 preventDefault');
+    assert.equal(opened().length, 2, '未白名单协议不应转发 openExternal');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
 test('issue #6：Cmd+Z 撤销 / Cmd+Shift+Z 重做（原生 execCommand 失效时用手动栈兜底）', async () => {
   const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
   const b = loadBridge({ fetch: fakeRealFetch });
@@ -615,5 +674,161 @@ test('issue #6：Cmd+Z 撤销 / Cmd+Shift+Z 重做（原生 execCommand 失效�
     assert.equal(ta._v, 'hello world', '再次重做应恢复 hello world');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击「本轮改动」（ChangedFiles）文件行 → 用 VS Code diff 打开，而不是 DSH 内置 review', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // DSH 把文件绝对路径放在按钮 aria-describedby 指向的隐藏 span 里：
+    // <button aria-describedby="p0">…</button><span id="p0" hidden>/ws/src/a.ts</span>
+    b.docElements.set('path-p0', { textContent: '/ws/src/a.ts' });
+
+    const clickRow = (attrs: Record<string, string>) => {
+      let prevented = false;
+      const button: any = {
+        getAttribute: (name: string) => attrs[name] ?? null,
+        closest: (sel: string) => (sel === 'a' ? null : button),
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const opened = (kind: string) => b.parentMessages.filter((m: any) => m.kind === kind);
+
+    // 文件行：阻止 DSH 打开 review，改为转发 openDiff（扩展侧用 git HEAD 基线开 VS Code diff）
+    assert.equal(clickRow({ 'aria-describedby': 'path-p0' }), true, '文件行必须 preventDefault');
+    assert.equal(opened('openDiff').length, 1);
+    assert.equal(opened('openDiff')[0].path, '/ws/src/a.ts');
+    assert.equal(opened('openFile').length, 0, '不应再退回普通打开');
+
+    // 多文件卡头没有 aria-describedby（打开的是整轮 review），保持 DSH 行为：不拦截
+    assert.equal(clickRow({}), false, '多文件卡头不应被拦截');
+    // 折叠开关同理
+    assert.equal(clickRow({ 'aria-expanded': 'false' }), false, '折叠开关不应被拦截');
+    assert.equal(opened('openDiff').length, 1, '解析不出路径时不应转发 openDiff');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 → 只读工具用 VS Code 打开文件', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // ToolRow 的文件链接：<div data-tool="read"><button class="fileLink_xxx">src/a.ts</button></div>
+    // 路径就是按钮文案（DSH 已按 cwd 相对化；扩展侧再按会话 cwd 拼绝对路径）
+    const clickFileLink = (tool: string) => {
+      let prevented = false;
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? tool : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          return button; // FILE_ENTRY_SELECTOR 里的 fileLink 按钮
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const messages = (kind: string) => b.parentMessages.filter((m: any) => m.kind === kind);
+
+    // read 等只读工具：打开文件（不弹 diff）
+    assert.equal(clickFileLink('read'), true, '工具行文件链接必须 preventDefault');
+    assert.equal(messages('openFile').length, 1);
+    assert.equal(messages('openFile')[0].path, 'src/a.ts');
+    assert.equal(messages('openDiff').length, 0);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击修改类工具行（write/edit/apply_patch）的文件链接 → 打开 VS Code diff', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const clickFileLink = (tool: string) => {
+      let prevented = false;
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? tool : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          return button;
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const diffs = () => b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+
+    assert.equal(clickFileLink('write'), true, 'write 行文件链接必须 preventDefault');
+    assert.equal(diffs().length, 1);
+    assert.equal(diffs()[0].path, 'src/a.ts');
+    assert.equal(b.parentMessages.filter((m: any) => m.kind === 'openFile').length, 0, '修改类工具不应只打开文件');
+
+    // edit / apply_patch 同理
+    clickFileLink('edit');
+    clickFileLink('apply_patch');
+    assert.equal(diffs().length, 3);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('「本轮改动」清单：成功响应写入缓存；重启后 404 用缓存回放 200，无缓存保持 404', async () => {
+  const SUMMARY = {
+    turn: 1, total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const url = 'http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7';
+
+  // ① 成功响应 → 把 summary 交给父页面（扩展宿主）缓存
+  const ok = loadBridge({ fetch: async () => jsonResponse(SUMMARY) });
+  try {
+    ok.apply();
+    ok.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await ok.window.fetch(url);
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 20)); // 等 clone().json() 的异步缓存投递
+    const puts = ok.parentMessages.filter((m: any) => m.kind === 'cacheSummaryPut');
+    assert.equal(puts.length, 1, '成功 summary 应写入缓存');
+    assert.equal(puts[0].key, 's1:7');
+    assert.deepEqual(puts[0].payload, SUMMARY);
+  } finally {
+    rmSync(ok.outDir, { recursive: true, force: true });
+  }
+
+  // ② Host 重启后 404 + 有缓存 → 合成 200，让卡片重新渲染
+  const miss = loadBridge({
+    fetch: async () => jsonResponse({}, 404),
+    summaryCache: (key) => (key === 's1:7' ? SUMMARY : undefined),
+  });
+  try {
+    miss.apply();
+    miss.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await miss.window.fetch(url);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), SUMMARY);
+  } finally {
+    rmSync(miss.outDir, { recursive: true, force: true });
+  }
+
+  // ③ 404 且无缓存 → 保持 404（不改变 DSH 原有行为）
+  const bare = loadBridge({ fetch: async () => jsonResponse({}, 404) });
+  try {
+    bare.apply();
+    bare.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await bare.window.fetch(url);
+    assert.equal(res.status, 404);
+  } finally {
+    rmSync(bare.outDir, { recursive: true, force: true });
   }
 });

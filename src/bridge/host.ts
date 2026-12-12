@@ -178,6 +178,16 @@ export interface BridgeMessageDeps {
   rmFile?: (path: string) => Thenable<void>;
   /** 回执消息投递（生产接 webview.postMessage）——v0.3.0 saveImage/deleteImages 回执 */
   reply?: (msg: PanelMessage) => Thenable<void>;
+  /** 读取文件当前文本（UTF-8）；不存在/二进制/不可读返回 null —— v0.6.0「在 VS Code 里看改动」用 */
+  readFileText?: (path: string) => Thenable<string | null>;
+  /** 读取文件在 git HEAD 中的版本：null=不是 git 工作区；''=未跟踪（按新增文件处理）—— 同上 */
+  readGitOriginal?: (path: string) => Thenable<string | null>;
+  /** 用 VS Code 原生 diff 打开改动（after 由 workspaceRoot/path 指向的文件提供）—— 同上 */
+  openDiff?: (args: { path: string; before: string; name: string }) => Thenable<void>;
+  /** 「本轮改动」清单缓存读取（扩展宿主持久化）——v0.6.0 历史保留用；缺省则回放不了 */
+  loadCachedSummary?: (key: string) => Thenable<unknown | undefined>;
+  /** 「本轮改动」清单缓存写入（扩展宿主持久化）—— 同上 */
+  saveCachedSummary?: (key: string, payload: unknown) => Thenable<void>;
 }
 
 /**
@@ -257,16 +267,94 @@ export function resolveBridgePath(raw: string, sessionCwd: string | undefined, w
  * 处理桥接消息：外链打开走协议白名单，文件跳转走路径解析。
  */
 export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessageDeps): Promise<void> {
+  if (msg.type === 'bridgeCacheSummaryPut') {
+    // 「本轮改动」清单：成功响应的 summary 存进扩展宿主持久化，重启 DSH 后回放用。
+    // 缓存失败（globalState 写失败/配额）不影响页面自身，直接忽略。
+    if (deps.saveCachedSummary !== undefined && msg.key !== '') {
+      try {
+        await deps.saveCachedSummary(msg.key, msg.payload);
+      } catch {
+        /* 缓存失败不影响页面 */
+      }
+    }
+    return;
+  }
+  if (msg.type === 'bridgeCacheSummaryGet') {
+    // 页面在 summary 请求 404 时来取缓存；无论有没有都回执（bridge 侧有 3s 超时兜底）。
+    let payload: unknown;
+    if (deps.loadCachedSummary !== undefined && msg.key !== '') {
+      try {
+        payload = await deps.loadCachedSummary(msg.key);
+      } catch {
+        payload = undefined;
+      }
+    }
+    await deps.reply?.({
+      type: 'bridgeCacheSummaryAck', requestId: msg.requestId,
+      ...(payload === undefined ? {} : { payload }),
+    });
+    return;
+  }
   if (msg.type === 'bridgeOpenExternal') {
-    // 协议白名单：仅 http/https（与桥接侧白名单双重校验，纵深防御）
-    if (/^https?:\/\//i.test(msg.url)) {
+    // 协议白名单：http/https（系统浏览器）与 mailto（系统邮件客户端）；
+    // 与桥接侧白名单双重校验，纵深防御（javascript:/file: 等仍被拒绝）
+    if (/^(?:https?|mailto):/i.test(msg.url)) {
       try {
         await deps.openExternal(msg.url);
       } catch (err) {
-        // 打开外链可能失败（如无默认浏览器），捕获后给用户可见反馈而非未处理拒绝
+        // 打开外链可能失败（如无默认浏览器/邮件客户端），捕获后给用户可见反馈而非未处理拒绝
         deps.showWarning(`无法打开链接：${msg.url}（${errSummary(err)}）`);
       }
     }
+    return;
+  }
+  if (msg.type === 'bridgeOpenDiff') {
+    // 「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 = git HEAD）。
+    // 不是 git 工作区 / 读不到文本时回退成直接打开文件，绝不让点击变哑。
+    const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    if (r.kind === 'abs' && deps.readFileText !== undefined && deps.readGitOriginal !== undefined && deps.openDiff !== undefined) {
+      let original: string | null;
+      let current: string | null;
+      try {
+        original = await deps.readGitOriginal(r.path);
+        current = await deps.readFileText(r.path);
+      } catch {
+        original = null;
+        current = null;
+      }
+      if (original !== null && current !== null) {
+        if (original === current) {
+          // 相对 git HEAD 完全一致（例如本轮的改动已经提交）：空 diff 没有任何信息，
+          // 改为打开文件并说明原因——否则用户会以为「点了 diff 但没效果」。
+          try {
+            await deps.openTextDocument(r.path);
+          } catch (err) {
+            deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);
+            return;
+          }
+          deps.showWarning(`该文件相对 git HEAD 没有改动（可能已提交），已改为打开文件：${r.path}`);
+          return;
+        }
+        try {
+          await deps.openDiff({ path: r.path, before: original, name: basename(r.path) });
+        } catch (err) {
+          deps.showWarning(`无法生成差异视图：${r.path}（${errSummary(err)}）`);
+        }
+        return;
+      }
+    }
+    if (r.kind === 'abs') {
+      try {
+        await deps.openTextDocument(r.path);
+      } catch (err) {
+        deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);
+      }
+      return;
+    }
+    // 相对路径没有基准：把「缺哪个基准」与出路一起说清楚（与 bridgeOpenFile 同口径）
+    const reason = msg.missReason !== undefined ? `，会话目录不可用（${msg.missReason}）` : '';
+    const base = deps.workspaceRoot === undefined ? '未打开文件夹' : `工作区根 ${deps.workspaceRoot}`;
+    deps.showWarning(`无法解析路径：${msg.path}（${base}${reason}）——请改用绝对路径，或在 VS Code 中打开该文件所在文件夹`);
     return;
   }
   if (msg.type === 'bridgeOpenFile') {

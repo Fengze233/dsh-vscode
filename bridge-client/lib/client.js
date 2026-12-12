@@ -462,19 +462,67 @@ window.__ModuleLoader__.load({
       if (menuEl) menuEl.style.display = "none";
     }
 
-    // —— DOM 拦截：外链与文件入口（markdown 文件名 / produced 芯片 / present 卡片）点击 → postMessage 转发给父页面（扩展） ——
+    // 把「在 VS Code 里打开文件」转发给扩展宿主：带上会话 cwd，
+    // 相对路径才能按会话目录解析（issue #32）；取不到时退回工作区根兜底。
+    // 取 cwd 只为「相对路径按会话目录解析」：DSH 页面结构变化时不能让整个点击变哑，
+    // 因此取值包一层 try/catch，失败就按旧行为（不带 cwd）转发。
+    function postPathMessage(filePath, build) {
+      let sessionCwd;
+      let cwdMiss;
+      try {
+        sessionCwd = resolveSessionCwd(dshCtx, lastSeenSessionId);
+        // 取不到时记录「卡在哪一步」：扩展侧的提示会把它一并显示出来，
+        // 用户无需开 DevTools 就能反馈（no-ctx = cordis 未注入上下文）。
+        if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, lastSeenSessionId);
+      } catch (err) {
+        cwdMiss = 'resolver-threw';
+        console.log("[dsh-vscode-bridge] resolveSessionCwd failed; open without cwd", err);
+      }
+      if (sessionCwd === undefined) {
+        console.log("[dsh-vscode-bridge] openFile without session cwd:", cwdMiss);
+      }
+      parent.postMessage(build(filePath, sessionCwd, cwdMiss), "*");
+    }
+
+    function postOpenFile(filePath) {
+      postPathMessage(filePath, buildOpenFileMessage);
+    }
+
+    function postOpenDiff(filePath) {
+      postPathMessage(filePath, buildOpenDiffMessage);
+    }
+
+    // 按 id 取元素（ChangedFiles 卡片的文件绝对路径放在 aria-describedby 指向的 span 里）；
+    // 老测试桩可能没有 getElementById，缺了就当取不到，不能因此让点击变哑。
+    function elementById(id) {
+      if (typeof document.getElementById !== "function") return null;
+      return document.getElementById(id);
+    }
+
+    // —— DOM 拦截：外链与文件入口（markdown 文件名 / produced 芯片 / present 卡片 / 本轮改动卡片）点击 → postMessage 转发给父页面（扩展） ——
     function bindLinkInterception() {
       document.addEventListener("click", (e) => {
         if (bridgeToken === "") return; // 未握手（普通浏览器打开）不激活
         const target = e.target;
         if (!target || typeof target.closest !== "function") return;
-        // 外链：DSH 前端渲染为 <a target="_blank">，白名单校验后转发系统浏览器打开
+        // 外链：DSH 前端给 http(s) 链接挂了 target="_blank"，但 mailto:/tel: 等就是普通 <a href>，
+        // 点击会让 iframe 自己导航；VS Code 无法处理外部协议 → 空白页（issue：点邮箱后界面空白）。
+        // 因此统一拦截：白名单协议转发给扩展打开，其余显式协议只阻止导航。
         const anchor = target.closest("a");
-        if (anchor && isAllowedExternalUrl(anchor.href)) {
-          e.preventDefault();
-          e.stopPropagation();
-          parent.postMessage(buildOpenExternalMessage(anchor.href), "*");
-          return;
+        if (anchor) {
+          const action = anchorClickAction(anchor.href);
+          if (action === "open") {
+            e.preventDefault();
+            e.stopPropagation();
+            parent.postMessage(buildOpenExternalMessage(anchor.href), "*");
+            return;
+          }
+          if (action === "block") {
+            // 未列入白名单的显式协议：禁止 iframe 导航，避免整片空白
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
         }
         // 文件入口按钮：markdown 文件名（CSS Module 哈希类名）/ produced 芯片 / present 卡片
         // 统一走 FILE_ENTRY_SELECTOR + resolveFileEntryPath（替代原先恒不命中的
@@ -485,26 +533,29 @@ window.__ModuleLoader__.load({
           if (path !== null && path !== "") {
             e.preventDefault();
             e.stopPropagation();
-            // 带上会话 cwd：DSH 会话 cwd 与 VS Code 工作区根不一致时，
-            // 相对路径必须按会话 cwd 解析，否则会打开错文件或报不存在（issue #32）。
-            // 取不到 cwd 时不带该字段，由扩展侧退回工作区根兜底（旧行为）。
-            // 取 cwd 只为「相对路径按会话目录解析」：DSH 页面结构变化时不能让整个点击变哑，
-            // 因此取值包一层 try/catch，失败就按旧行为（不带 cwd）转发。
-            let sessionCwd;
-            let cwdMiss;
-            try {
-              sessionCwd = resolveSessionCwd(dshCtx, lastSeenSessionId);
-              // 取不到时记录「卡在哪一步」：扩展侧的提示会把它一并显示出来，
-              // 用户无需开 DevTools 就能反馈（no-ctx = cordis 未注入上下文）。
-              if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, lastSeenSessionId);
-            } catch (err) {
-              cwdMiss = 'resolver-threw';
-              console.log("[dsh-vscode-bridge] resolveSessionCwd failed; open without cwd", err);
-            }
-            if (sessionCwd === undefined) {
-              console.log("[dsh-vscode-bridge] openFile without session cwd:", cwdMiss);
-            }
-            parent.postMessage(buildOpenFileMessage(path, sessionCwd, cwdMiss), "*");
+            // 工具行（write / edit / apply_patch）里的文件链接：打开 VS Code diff（基线 git HEAD），
+            // 与「本轮改动」卡片一致；read / search 等只读工具保持「直接打开文件」。
+            const toolRow = target.closest("[data-tool]");
+            const toolName = toolRow !== null && toolRow !== undefined && typeof toolRow.getAttribute === "function"
+              ? toolRow.getAttribute("data-tool")
+              : "";
+            if (isFileMutationTool(toolName)) postOpenDiff(path);
+            else postOpenFile(path);
+            return;
+          }
+        }
+        // 「本轮改动」卡片（ChangedFiles，标题形如 “Edited N files”）：DSH 点行/单文件卡头会打开
+        // 它自己的右侧 review 面板；在 VS Code 里改为用 VS Code 的 diff 编辑器打开该文件
+        // （基线为 git HEAD；非 git 工作区由扩展侧回退成直接打开文件）。
+        // 多文件卡头没有 aria-describedby（打开的是整轮 review，不是单个文件），保持 DSH 行为。
+        const changedBtn = target.closest("[data-changed-files] button");
+        if (changedBtn) {
+          const changedPath = resolveChangedFilePath(changedBtn, elementById);
+          if (changedPath !== null && changedPath !== "") {
+            e.preventDefault();
+            e.stopPropagation();
+            postOpenDiff(changedPath);
+            return;
           }
         }
       }, true); // 捕获阶段：先于 DSH 自身处理器
@@ -588,6 +639,15 @@ window.__ModuleLoader__.load({
         if (pending) {
           readPending.delete(d.requestId);
           pending.resolve(d.ok, d.ok && typeof d.text === "string" ? d.text : "");
+        }
+        return;
+      }
+      // 「本轮改动」清单缓存回执：resolve 等待中的 summary 读取（无缓存时 payload 缺省）
+      if (d.kind === "cacheSummaryAck" && typeof d.requestId === "string") {
+        const pending = summaryCachePending.get(d.requestId);
+        if (pending) {
+          summaryCachePending.delete(d.requestId);
+          pending(d.payload === undefined ? null : d.payload);
         }
         return;
       }
@@ -771,13 +831,94 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // —— 「本轮改动」卡片持久化 ——
+    // 卡片清单来自 GET api/changes.summary，由 Host 用「内存记录 + tmpdir 快照」按需服务，
+    // 进程重启 / Session 释放后一律 404（DSH 官方设计），于是卡片在下次打开会话时消失。
+    // 在 VS Code 面板里由扩展宿主（globalState）保留成功响应：重启后同一坐标 404 时回放缓存，
+    // 卡片就能像 Copilot 的历史改动一样保留。只是清单（文件/行数），不缓存 diff 内容。
+    const summaryCachePending = new Map(); // requestId -> resolve(payload|null)
+    let summaryCacheCounter = 0;
+
+    /** 只认 GET api/changes.summary?sessionId=…&seq=…，返回缓存键 */
+    function changesSummaryCoords(input) {
+      let url;
+      try {
+        url = new URL(resolveFetchUrl(input), window.location.href);
+      } catch {
+        return null;
+      }
+      if (!url.pathname.endsWith("/api/changes.summary")) return null;
+      const sessionId = url.searchParams.get("sessionId") || "";
+      const seq = url.searchParams.get("seq") || "";
+      if (sessionId === "" || !/^\d+$/.test(seq)) return null;
+      return { key: sessionId + ":" + seq };
+    }
+
+    /** 向扩展宿主取缓存；超时/无缓存解析为 null（不阻塞页面原有的 404 路径） */
+    function cacheSummaryGet(key) {
+      const requestId = "chgc-" + (++summaryCacheCounter) + "-" + Date.now();
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          summaryCachePending.delete(requestId);
+          resolve(null);
+        }, 3000);
+        summaryCachePending.set(requestId, (payload) => {
+          clearTimeout(timer);
+          summaryCachePending.delete(requestId);
+          resolve(payload);
+        });
+        parent.postMessage({ kind: "cacheSummaryGet", key, requestId }, "*");
+      });
+    }
+
+    /** 缓存成功响应（清单很小；由扩展宿主做容量/过期清理） */
+    function cacheSummaryPut(key, payload) {
+      try {
+        parent.postMessage({ kind: "cacheSummaryPut", key, payload }, "*");
+      } catch {
+        /* 父页面不可达（普通浏览器）：放弃缓存，不影响页面本身 */
+      }
+    }
+
+    function cachedSummaryResponse(payload) {
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+
     // 拦截 prompt RPC：发送含图内容被「模型不支持图像输入」拒绝时，把图片落盘为文件、
     // 以「原文 + 图片地址」重发，并用重发成功响应顶替被拒响应返回给 DSH——
     // 用户视角：图片照常发出、模型正常回答，全程无感知，不再弹"不支持图像输入"报错。
     function interceptPromptFetch() {
       const origFetch = window.fetch.bind(window);
       window.fetch = async (input, init) => {
-        const res = await origFetch(input, init);
+        const summary = bridgeToken === "" ? null : changesSummaryCoords(input);
+        const isGet = !init || init.method === undefined || String(init.method).toUpperCase() === "GET";
+        let res;
+        try {
+          res = await origFetch(input, init);
+        } catch (err) {
+          // 网络层失败也尝试回放缓存（重启后 Host 短暂不可达时卡片不至于闪没）
+          if (summary !== null && isGet) {
+            const cached = await cacheSummaryGet(summary.key);
+            if (cached !== null) return cachedSummaryResponse(cached);
+          }
+          throw err;
+        }
+        if (summary !== null && isGet) {
+          if (res.ok) {
+            // 成功响应缓存一份；clone 读取不影响调用方拿到的响应
+            const clone = res.clone();
+            void clone.json().then((value) => {
+              if (value !== null && typeof value === "object") cacheSummaryPut(summary.key, value);
+            }).catch(() => {});
+          } else {
+            // Host 已经不认这次 summary（重启/会话释放）：用缓存合成 200 响应
+            const cached = await cacheSummaryGet(summary.key);
+            if (cached !== null) return cachedSummaryResponse(cached);
+          }
+        }
         try {
           if (!imageFallbackEnabled || bridgeToken === "") return res;
           if (!init || init.method !== "POST" || typeof init.body !== "string" || init.body === "") return res;

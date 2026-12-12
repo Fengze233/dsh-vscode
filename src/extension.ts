@@ -10,6 +10,8 @@ import { createProcessRunner, findInPath, findInPathPosix, resolveDshPackageJson
 import { desktopRootFromShim } from './service/launcher';
 import { ServiceManager, type ManagerOptions } from './service/manager';
 import { DshPanelProvider } from './panel/provider';
+import { DiffViewer } from './panel/diff-view';
+import { ChangesSummaryCache } from './bridge/changes-cache';
 import { StatusBarController } from './statusbar';
 import { resolveWorkspaceRoot } from './workspaceRoot';
 import { formatMentions, type MentionTarget } from './chatMentions';
@@ -601,9 +603,22 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
+  // 会话「本轮改动」卡片：VS Code 原生 diff（基线 git HEAD；非 git 工作区回退打开文件）
+  const diffViewer = new DiffViewer();
+  context.subscriptions.push(diffViewer);
+  // 「本轮改动」清单缓存：DSH 重启后 Host 不再提供 summary，用 globalState 回放（历史保留）
+  const changesSummaryCache = new ChangesSummaryCache(context.globalState);
+
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean): PanelProviderUiOpts => ({
     authState: () => authSessionState,
+    // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
+    openDiff: (args) => diffViewer.openDiff(args),
+    // 「本轮改动」清单缓存（重启 DSH 后回放，卡片历史保留）
+    changesSummaryCache: {
+      get: (key) => changesSummaryCache.get(key),
+      put: (key, payload) => changesSummaryCache.put(key, payload),
+    },
     frameBaseOverride: () =>
       authProxyStarted && authSessionState === 'ok' && manager?.getSnapshot().state === 'ready' ? (authProxy?.baseUrl ?? null) : null,
     onAuthUrlSubmit: (url) => void handleAuthUrlSubmit(url),

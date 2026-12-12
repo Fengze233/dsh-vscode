@@ -2,17 +2,46 @@
 // 说明：本文件是唯一实现与单测目标；生产环境在构建时（scripts/build.mjs）把它
 // 内联进 client.js 工厂，保证"生产运行的逻辑 = 单测验证的逻辑"同一份源码。
 
-// 外链协议白名单：只允许 http/https，杜绝 javascript:/file: 等危险协议
+// 外链协议白名单：http/https 交给系统浏览器，mailto 交给系统邮件客户端；
+// 其余协议（javascript:/file:/tel:/自定义 scheme）一律不放行，杜绝危险协议。
+const OPENABLE_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+
+// 外链协议白名单：只允许 http/https/mailto，杜绝 javascript:/file: 等危险协议
 export function isAllowedExternalUrl(url) {
   // 非字符串或空串一律拒绝
   if (typeof url !== 'string' || url.trim() === '') return false;
   try {
     // 用 URL 解析取协议；无效 URL 会抛错，落入 catch 返回 false
     const protocol = new URL(url).protocol;
-    return protocol === 'http:' || protocol === 'https:';
+    return OPENABLE_PROTOCOLS.has(protocol);
   } catch {
     return false;
   }
+}
+
+/**
+ * 判定一次 <a> 点击该怎么处理（issue：点击会话里的邮箱地址后整个面板空白）。
+ *
+ * 背景：DSH 前端只给 http(s) 链接挂 target="_blank" 与 onClick 处理器；mailto: 等
+ * 其它协议就是普通 <a href>，点击会走「iframe 自身导航」。VS Code webview 无法处理
+ * 外部协议，导航失败后 iframe 停在错误页 = 面板整片空白，只能重启恢复。
+ *
+ * - 'open'  ：协议在白名单内 → 阻止默认导航，转发给扩展 vscode.env.openExternal
+ * - 'block' ：带显式协议但不在白名单（mailto 之外的 tel:/file:/自定义 scheme 等）→
+ *             只阻止默认导航，绝不让 iframe 自己导航（宁可无反应，也不能变空白）
+ * - 'ignore'：空/非法 URL，不干预（页面内相对链接、锚点解析后是 http(s)，会走 'open'）
+ *
+ * @param url 已解析的 anchor.href
+ */
+export function anchorClickAction(url) {
+  if (typeof url !== 'string' || url.trim() === '') return 'ignore';
+  let protocol;
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    return 'ignore';
+  }
+  return OPENABLE_PROTOCOLS.has(protocol) ? 'open' : 'block';
 }
 
 // 构造"打开外链"消息（父页面 → 扩展 → 系统浏览器）
@@ -24,6 +53,14 @@ export function buildOpenExternalMessage(url) {
 export function buildOpenFileMessage(path, cwd, missReason) {
   if (cwd !== undefined) return { kind: 'openFile', path, cwd };
   return missReason === undefined ? { kind: 'openFile', path } : { kind: 'openFile', path, missReason };
+}
+
+// 构造"用 VS Code diff 打开改动"消息（cwd 为会话工作目录，可选）。
+// 与 openFile 同形；扩展侧用「git HEAD 基线 vs 当前文件」打开 VS Code 原生 diff，
+// 不是 git 工作区时回退成直接打开文件。
+export function buildOpenDiffMessage(path, cwd, missReason) {
+  if (cwd !== undefined) return { kind: 'openDiff', path, cwd };
+  return missReason === undefined ? { kind: 'openDiff', path } : { kind: 'openDiff', path, missReason };
 }
 
 /**
@@ -126,10 +163,30 @@ export const FILE_ENTRY_SELECTOR = [
   'button[class*="fileMention"]',
   '[data-produced-files-row] button[title]',
   '[data-presented-file] button[title]',
+  // 工具行（chat 处理过程 / trajectory）里的文件链接：ToolRow 渲染成
+  // `<button class="fileLink_…">`（单文件摘要）或 `<button class="fileTargetLink_…">`
+  // （补丁行里的多文件），文案即相对 cwd 的显示路径；不加这条时点击落到 DSH 自己的预览。
+  '[data-tool] button[class*="fileLink"]',
+  '[data-tool] button[class*="fileTargetLink"]',
 ].join(', ');
 
 /** 需要排除的文件入口候选：宿主原生菜单触发器（如 present 卡片的「更多」按钮） */
 const FILE_ENTRY_EXCLUDE_SELECTOR = '[aria-haspopup]';
+
+/**
+ * 会修改文件的工具行（DSH 的 file-mutation toolview 注册的就是这三个）。
+ * 点这些工具行里的文件链接应打开 VS Code diff（基线 git HEAD），而不是只打开文件；
+ * read / search 等只读工具保持「打开文件」。
+ */
+export const FILE_MUTATION_TOOLS = ['write', 'edit', 'apply_patch'];
+
+/**
+ * 工具名是否属于「修改文件」类（纯字符串判断，便于单测）。
+ * @param name ToolRow 的 `data-tool` 属性（wire 工具名）
+ */
+export function isFileMutationTool(name) {
+  return typeof name === 'string' && FILE_MUTATION_TOOLS.indexOf(name) >= 0;
+}
 
 /**
  * 从按钮的标签文案里抽取被引号包裹的路径。
@@ -176,6 +233,40 @@ export function resolveFileEntryPath(btn) {
   // 无引号：仅当整串仍像单个路径时才采用（排除「queued a.ts, b.ts」这类多文件摘要）
   if (label.includes('\n') || /\s/.test(label) || label.includes(' ')) return null;
   return label;
+}
+
+/**
+ * 从「本轮改动」卡片（DSH 的 `ChangedFiles`，标题形如 “Edited N files”）的按钮解析文件路径。
+ *
+ * 背景（DSH 0.2.2-rc.5 产物实证）：该卡片的文件行与单文件卡头都是 `<button>`，点击由 DSH
+ * 自己打开右侧 review 面板（diff 视图）；文件绝对路径并不在按钮属性里，而是放在按钮
+ * `aria-describedby` 指向的隐藏 `<span>` 文本里：
+ *   `<div data-changed-files> … <button aria-describedby="p0">…</button><span id="p0" hidden>/abs/path</span>`
+ * VS Code 里我们希望点它直接打开文件，所以要按 id 把路径取回来。
+ *
+ * 取不到就返回 null（多文件卡头没有 `aria-describedby`：它打开的是整轮 review、
+ * 不是单个文件，保持 DSH 自己的行为；折叠开关同理）。
+ *
+ * @param btn 形如按钮的元素（只要求 getAttribute）
+ * @param getById id → 元素的查找函数（浏览器传 document.getElementById，单测传桩）
+ * @returns 文件路径；无法判断时返回 null
+ */
+export function resolveChangedFilePath(btn, getById) {
+  if (btn === null || btn === undefined || typeof btn.getAttribute !== 'function') return null;
+  const described = btn.getAttribute('aria-describedby');
+  if (typeof described !== 'string' || described.trim() === '') return null;
+  for (const id of described.trim().split(/\s+/)) {
+    if (id === '') continue;
+    let el = null;
+    try {
+      el = typeof getById === 'function' ? getById(id) : null;
+    } catch {
+      el = null;
+    }
+    const text = el !== null && el !== undefined && typeof el.textContent === 'string' ? el.textContent.trim() : '';
+    if (text !== '') return text;
+  }
+  return null;
 }
 
 // 构造"工作区同步回执"消息（bridgeAck，path 可选；version 为桥接包版本，供扩展侧日志识别代码版本）
