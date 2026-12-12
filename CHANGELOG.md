@@ -1,3 +1,20 @@
+## [Unreleased]
+
+### 修复
+
+- **点击会话里的邮箱地址（`mailto:`）后整个面板空白（0.5.1 反馈）**：DSH 前端只给 http(s)
+  链接挂 `target="_blank"` 与 onClick 处理器，`mailto:` 等其它协议就是普通 `<a href>`，点击会让
+  webview 里的 iframe 自己导航到外部协议；VS Code 无法处理外部协议，导航失败后 iframe 停在空白页
+  （只能重启服务恢复）。现在桥接的点击拦截把 `mailto:` 列入白名单并转发
+  `vscode.env.openExternal`（交给系统邮件客户端）；其它未列入白名单的显式协议
+  （`tel:` / `file:` / `javascript:` 等）一律 `preventDefault`，不再让 iframe 自己导航。
+  扩展侧的协议双重校验同步放行 `mailto:`。
+
+### 测试
+
+测试用例共 362 个；本地验证 359 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
+需要可写 DSH_HOME 的真实 dsh 集成用例 2 个）。
+
 ## [0.5.1] - 2026-11-28
 
 ### 新增
