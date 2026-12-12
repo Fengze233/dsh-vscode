@@ -2,6 +2,9 @@
 
 ### 新增
 
+- **点击诊断补充元素与 fiber 原因（v0.5.2-test4）**：`[click] file-entry` 日志现在附带被点击元素
+  的标签/类名与该按钮在 React fiber 上的诊断结果（`ok@n` / `path-no-line@n` / `no-filePath` /
+  `no-fiber-key`），用于区分「工具行（带目标行）」与「正文文件芯片（DSH 本身不记录行号）」。
 - **「本轮改动」卡片用 VS Code 原生 diff 打开**：会话里的 `Edited N files` 卡片（DSH 的
   `ChangedFiles`）原先点击文件行/单文件卡头会打开 DSH 内置的右侧 review 面板。现在改为用
   VS Code 的 diff 编辑器打开：基线取 git `HEAD` 版本（新增文件为空白），改后侧直接用磁盘上的

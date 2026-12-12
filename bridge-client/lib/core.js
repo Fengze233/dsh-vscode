@@ -239,28 +239,40 @@ export function resolveFileEntryPath(btn) {
  *   - 只在 props.filePath 是字符串时接受，避免把别的组件的同名字段当成目标。
  *
  * @param el 被点击的元素（需要带 React 私有的 `__reactFiber$…` 键）
+ * @param diag 可选诊断对象；函数把「为什么取不到行号」写进 diag.reason（只进日志，不参与判定）
  * @returns `{ path, line? }`；取不到时 null
  */
-export function readToolRowLocation(el) {
+export function readToolRowLocation(el, diag) {
+  const note = (reason) => {
+    if (diag !== null && diag !== undefined && typeof diag === 'object') diag.reason = reason;
+  };
   try {
-    if (el === null || el === undefined || typeof el !== 'object') return null;
+    if (el === null || el === undefined || typeof el !== 'object') {
+      note('bad-el');
+      return null;
+    }
     const fiberKey = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-    if (fiberKey === undefined) return null;
+    if (fiberKey === undefined) {
+      note('no-fiber-key');
+      return null;
+    }
     let fiber = el[fiberKey];
     // 深度上限防脏数据成环；ToolRow 的 fiber 通常在 10 层以内
     for (let depth = 0; fiber !== null && fiber !== undefined && depth < 40; depth += 1) {
       const props = fiber.memoizedProps;
       if (props !== null && typeof props === 'object' && typeof props.filePath === 'string' && props.filePath !== '') {
         const line = props.filePathLine;
-        return typeof line === 'number' && Number.isInteger(line) && line > 0
-          ? { path: props.filePath, line }
-          : { path: props.filePath };
+        const valid = typeof line === 'number' && Number.isInteger(line) && line > 0;
+        note(valid ? 'ok@' + depth : 'path-no-line@' + depth);
+        return valid ? { path: props.filePath, line } : { path: props.filePath };
       }
       fiber = fiber.return;
     }
+    note('no-filePath');
     return null;
   } catch {
     // React 内部结构不是稳定 API：任何异常都按「读不到」处理，点击继续走原有逻辑
+    note('threw');
     return null;
   }
 }

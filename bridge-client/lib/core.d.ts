@@ -70,7 +70,7 @@ export function resolveFileEntryPath(btn: unknown): string | null;
  * 从工具行文件链接的 React fiber 上读「路径 + 1-based 行号」：
  * 行号只在 ToolRow 的点击闭包里（DOM 属性没有），读不到返回 null，调用方回退属性解析。
  */
-export function readToolRowLocation(el: unknown): { path: string; line?: number } | null;
+export function readToolRowLocation(el: unknown, diag?: { reason?: string }): { path: string; line?: number } | null;
 
 /**
  * 从「本轮改动」卡片（ChangedFiles）的按钮解析文件路径：
