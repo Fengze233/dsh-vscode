@@ -96,6 +96,25 @@ test('handleBridgeMessage bridgeOpenDiff：非 git 工作区（readGitOriginal �
   assert.deepEqual(opened, ['/ws/a.ts']);
 });
 
+test('handleBridgeMessage bridgeOpenDiff：相对 git HEAD 无改动时不打开空 diff，改为打开文件并提示', async () => {
+  // 改动已提交时 git HEAD 与磁盘一致：空 diff 没有信息量，用户会以为「没效果」
+  const opened: unknown[] = [];
+  const warnings: string[] = [];
+  let diffCalled = false;
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async (p) => { opened.push(p); },
+    showWarning: (m) => { warnings.push(m); },
+    readFileText: async () => 'same\n',
+    readGitOriginal: async () => 'same\n',
+    openDiff: async () => { diffCalled = true; },
+  });
+  assert.equal(diffCalled, false, '无改动时不应打开空 diff');
+  assert.deepEqual(opened, ['/ws/a.ts']);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('没有改动'), `提示应说明无改动，实际：${warnings[0]}`);
+});
+
 test('handleBridgeMessage bridgeOpenDiff：相对路径无基准时给出可执行提示', async () => {
   // 与 bridgeOpenFile 同口径：说明缺哪个基准、怎么解决，而不是静默无反应
   const warnings: string[] = [];

@@ -322,6 +322,18 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
         current = null;
       }
       if (original !== null && current !== null) {
+        if (original === current) {
+          // 相对 git HEAD 完全一致（例如本轮的改动已经提交）：空 diff 没有任何信息，
+          // 改为打开文件并说明原因——否则用户会以为「点了 diff 但没效果」。
+          try {
+            await deps.openTextDocument(r.path);
+          } catch (err) {
+            deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);
+            return;
+          }
+          deps.showWarning(`该文件相对 git HEAD 没有改动（可能已提交），已改为打开文件：${r.path}`);
+          return;
+        }
         try {
           await deps.openDiff({ path: r.path, before: original, name: basename(r.path) });
         } catch (err) {
