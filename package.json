@@ -2,7 +2,7 @@
   "name": "dsh-vscode-panel",
   "displayName": "DSH",
   "description": "Use DeepSeek Harness (DSH) inside VS Code — embedded web UI, auto-start, one-time-token auth, and file/clipboard/image bridge.",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "l10n": "./l10n",
   "publisher": "Fengze233",
   "icon": "assets/icon.png",
@@ -165,9 +165,22 @@
         "command": "dsh.addFolderToChat",
         "title": "%dsh.cmd.addFolderToChat.title%",
         "category": "DSH"
+      },
+      {
+        "command": "dsh.addSelectionToChat",
+        "title": "%dsh.cmd.addSelectionToChat.title%",
+        "category": "DSH",
+        "enablement": "editorHasSelection"
       }
     ],
     "menus": {
+      "editor/context": [
+        {
+          "command": "dsh.addSelectionToChat",
+          "when": "editorHasSelection",
+          "group": "1_modification@9"
+        }
+      ],
       "explorer/context": [
         {
           "command": "dsh.addToChat",

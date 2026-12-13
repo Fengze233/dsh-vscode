@@ -72,6 +72,9 @@ const messages = {
     'msg.addToChatOk': 'Added {count} file(s) to the DSH chat input.',
     'msg.addToChatFailed':
       'Could not add the file to DSH chat. Make sure the DSH panel is open (and the bridge is enabled), then try again.',
+    // 编辑器右键「DSH → 将所选内容添加到 DSH 中」
+    'msg.addSelectionEmpty': 'Select code in the editor first.',
+    'msg.addSelectionOk': 'Inserted {reference} into the DSH chat input.',
     // 桥接状态与警告
     'bridge.warnDegraded':
       'DSH bridge is not active. These features are unavailable: 1) click links to open in browser 2) click file paths to open in VS Code. You can retry installing the bridge or silence this warning.',
@@ -142,6 +145,9 @@ const messages = {
     // 资源管理器右键「DSH → 添加到对话」
     'msg.addToChatOk': '已把 {count} 个文件插入 DSH 输入框。',
     'msg.addToChatFailed': '未能添加到 DSH 对话：请先打开 DSH 面板（并确认桥接已启用）后重试。',
+    // 编辑器右键「DSH → 将所选内容添加到 DSH 中」
+    'msg.addSelectionEmpty': '请先在编辑器里选中要添加的代码。',
+    'msg.addSelectionOk': '已把 {reference} 插入 DSH 输入框。',
     'bridge.warnDegraded':
       'DSH 桥接未生效，以下功能不可用：①点击链接跳转浏览器 ②点击文件路径在 VS Code 打开。可重试安装桥接，或不再显示本警告。',
     'bridge.retryNow': '重试安装',

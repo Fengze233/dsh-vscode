@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  formatMention, formatMentions, relativeToRoot, toPosixPath,
+  formatMention, formatMentions, formatSelectionReference, relativeToRoot, toPosixPath,
 } from '../src/chatMentions';
 
 test('toPosixPath：Windows 反斜杠统一成正斜杠', () => {
@@ -54,4 +54,34 @@ test('formatMentions：批量生成并跳过无法表示的路径', () => {
     { path: '/proj/test', isDirectory: true },
     { path: '/proj/bad"name', isDirectory: false },
   ], '/proj'), ['@src/a.ts', '@test/']);
+});
+
+test('formatSelectionReference：单行写一个行号，冒号后留空格（@ 引用以空白为界）', () => {
+  assert.equal(
+    formatSelectionReference({ path: '/proj/src/a.ts', isDirectory: false }, 12, 12, '/proj'),
+    '@src/a.ts: 12',
+  );
+  // 冒号紧贴路径会把 `:12` 吞进引用路径（user-text-rules 的 @ 不分隔），所以必须有空格
+  assert.ok(/^@src\/a\.ts: 12$/u.test(
+    formatSelectionReference({ path: '/proj/src/a.ts', isDirectory: false }, 12, 12, '/proj') ?? '',
+  ));
+});
+
+test('formatSelectionReference：多行写成 起~止，含空白路径保留引号形态', () => {
+  assert.equal(
+    formatSelectionReference({ path: '/proj/src/a.ts', isDirectory: false }, 10, 20, '/proj'),
+    '@src/a.ts: 10~20',
+  );
+  assert.equal(
+    formatSelectionReference({ path: '/proj/my dir/a.ts', isDirectory: false }, 3, 5, '/proj'),
+    '@"my dir/a.ts": 3~5',
+  );
+});
+
+test('formatSelectionReference：行号非法或路径不可表示时返回 null', () => {
+  const target = { path: '/proj/src/a.ts', isDirectory: false } as const;
+  assert.equal(formatSelectionReference(target, 0, 3, '/proj'), null);
+  assert.equal(formatSelectionReference(target, 5, 3, '/proj'), null);
+  assert.equal(formatSelectionReference(target, 1.5, 3, '/proj'), null);
+  assert.equal(formatSelectionReference({ path: '/proj/a"b.ts', isDirectory: false }, 1, 2, '/proj'), null);
 });
