@@ -26,7 +26,6 @@
     "onView:dsh.panel",
     "onView:dsh.panel.secondary",
     "onWebviewPanel:dsh.editor",
-    "onView:dsh.panel.secondary",
     "onCommand:dsh.openPanel",
     "onCommand:dsh.openSecondary",
     "onCommand:dsh.openExternal",

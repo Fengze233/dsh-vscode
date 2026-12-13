@@ -52,15 +52,6 @@ export function binJsFromShim(dshCmdPath: string): string {
   return win32Path.join(win32Path.dirname(dshCmdPath), 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
 }
 
-/** 用 Windows 查找语义在 PATH 里找固定文件名（注意盘符含冒号，不能用 ':' 拆分） */
-export function findInPathWin(
-  target: string,
-  envPath: string | undefined,
-  exists: (p: string) => boolean,
-): string | null {
-  return findShimInPathWin(target, envPath, exists, () => true);
-}
-
 /**
  * 在 PATH 里找第一个「存在且满足 accept」的固定文件名。
  *
