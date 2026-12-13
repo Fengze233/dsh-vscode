@@ -7,15 +7,21 @@
   行号只是正文提示，`@` 部分仍是普通文件引用；**冒号后必须留空格**——DSH 的 @ 引用以空白为界，写成
   `@a.ts:10` 会把 `:10` 一并当成路径、引用直接失效。命令标题随 VS Code 语言本地化
   （英文 `Add Selection to DSH`），右键菜单只在有选中内容时出现。
-- **「本轮改动」卡片用 VS Code 原生 diff 打开**：会话里的 `Edited N files` 卡片（DSH 的
-  `ChangedFiles`）原先点击文件行/单文件卡头会打开 DSH 内置的右侧 review 面板。现在改为用
-  VS Code 的 diff 编辑器打开：基线取 git `HEAD` 版本（新增文件为空白），改后侧直接用磁盘上的
-  文件；非 git 工作区 / 二进制文件回退为直接打开文件。文件路径取自按钮 `aria-describedby`
-  指向的隐藏 span（DSH 0.2.2-rc.5 产物实证）。多文件卡头没有 `aria-describedby`（打开的是整轮
-  review），保持 DSH 行为。
-- **工具行里的文件链接在 VS Code 打开**：chat 处理过程 / trajectory 行的文件链接
-  （`ToolRow` 的 `fileLink` / `fileTargetLink` 按钮）原先走 DSH 自己的文件预览，现在纳入
-  `FILE_ENTRY_SELECTOR` 统一转发 `openFile`，与点 markdown 文件名 / 交付卡片一致。
+- **「本轮改动」卡片用 VS Code 原生 diff 打开（优先 DSH turn 快照）**：会话里的 `Edited N files`
+  卡片（DSH 的 `ChangedFiles`）原先点击文件行/单文件卡头会打开 DSH 内置的右侧 review 面板。现在
+  改为用 VS Code 的 diff 编辑器打开，并优先使用 DSH 的 turn 快照：桥接在页面里按 summary 清单定位
+  文件 index 后取 `/api/changes.diff`，扩展侧用「磁盘当前内容 + 反向套用 hunk」还原改前侧，忠实
+  反映卡片里的 +N/-M——即使改动已经提交也能看到本轮改了什么。快照取不到 / 对不上 / 二进制时退回
+  git `HEAD` 基线；相对 `HEAD` 也没有改动时打开文件并提示，不展示空 diff。文件路径取自按钮
+  `aria-describedby` 指向的隐藏 span（DSH 0.2.2-rc.5 产物实证）。多文件卡头没有 `aria-describedby`
+  （打开的是整轮 review），保持 DSH 行为。
+- **修改类工具行的文件链接打开 diff**：chat 处理过程 / trajectory 里 `write` / `edit` /
+  `apply_patch` 工具行的文件链接（`ToolRow` 的 `fileLink` / `fileTargetLink` 按钮）改为打开同一套
+  VS Code diff（同样优先 turn 快照）；`read` / `search` 等只读工具保持直接打开文件。
+- **「本轮改动」卡片在会话历史里保留**：DSH 的改动清单由 Host 按「内存记录 + tmpdir 快照」按需
+  服务，进程重启 / 会话释放后同一坐标一律 404，历史里的卡片随之消失。现在把页面成功拿到的
+  summary 清单存进扩展宿主 `globalState`，重启后 404 时回放缓存；30 天过期、最多 200 条 / 512KB，
+  只缓存清单（文件与行数），不缓存 diff。
 
 ### 修复
 
@@ -37,9 +43,9 @@
 
 ### 测试
 
-测试用例共 383 个；本地验证 380 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
+测试用例共 413 个；本地验证 410 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
 需要可写 DSH_HOME 的真实 dsh 集成用例 2 个）。CI 兼容矩阵在 Ubuntu 与 Windows 上跑全量测试
-（Windows 侧 381 通过 / 2 跳过）。
+（Windows 侧 411 通过 / 2 跳过）。
 
 ## [0.5.1] - 2026-11-28
 

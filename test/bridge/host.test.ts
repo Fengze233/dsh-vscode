@@ -146,6 +146,178 @@ test('handleBridgeMessage bridgeOpenDiff：diff 打开抛错时提示，不冒�
   assert.ok(warnings[0].includes('vscode.diff failed'), `提示应含错误摘要，实际：${warnings[0]}`);
 });
 
+test('handleBridgeMessage bridgeOpenDiff：git HEAD 基线 + 当前文本 → 打开 VS Code diff', async () => {
+  // 「本轮改动」卡片：readGitOriginal 给基线，readFileText 给改后侧，交给 openDiff（扩展侧 vscode.diff）
+  const opened: unknown[] = [];
+  let warned = 0;
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/src/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async (p) => { opened.push(p); },
+    showWarning: () => { warned += 1; },
+    readFileText: async () => 'after\n',
+    readGitOriginal: async () => 'before\n',
+    openDiff: async (args) => { opened.push(args); },
+  });
+  assert.equal(warned, 0);
+  assert.deepEqual(opened, [{ path: '/ws/src/a.ts', before: 'before\n', name: 'a.ts' }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：非 git 工作区（readGitOriginal 为 null）回退打开文件', async () => {
+  // 不在 git 工作区 / 读不到文本：必须继续走「直接打开文件」，不能让点击变哑
+  const opened: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async (p) => { opened.push(p); },
+    showWarning: () => {},
+    readFileText: async () => 'x',
+    readGitOriginal: async () => null,
+    openDiff: async () => { throw new Error('should not open diff'); },
+  });
+  assert.deepEqual(opened, ['/ws/a.ts']);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：带 DSH turn 快照时按 hunk 还原两侧文本（不依赖 git）', async () => {
+  const opened: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: '/ws/a.ts',
+    diff: {
+      kind: 'text', before: true, after: true, coarse: false,
+      hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+    },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => { throw new Error('should not open file'); },
+    showWarning: () => {},
+    readFileText: async () => 'a\nc\n',
+    readGitOriginal: async () => { throw new Error('git should not be used'); },
+    openDiff: async (args) => { opened.push(args); },
+  });
+  assert.deepEqual(opened, [{ path: '/ws/a.ts', before: 'a\nb\n', after: 'a\nc\n', name: 'a.ts' }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：本轮新增文件 → 改前为空、改后为当前内容', async () => {
+  const opened: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: '/ws/new.ts',
+    diff: {
+      kind: 'text', before: false, after: true, coarse: false,
+      hunks: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: ['+x'] }],
+    },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => 'x\n',
+    openDiff: async (args) => { opened.push(args); },
+  });
+  assert.deepEqual(opened, [{ path: '/ws/new.ts', before: '', after: 'x\n', name: 'new.ts' }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：快照 hunk 与磁盘对不上时退回 git 基线', async () => {
+  const opened: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: '/ws/a.ts',
+    diff: {
+      kind: 'text', before: true, after: true, coarse: false,
+      hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+    },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => 'a\nzzz\n',
+    readGitOriginal: async () => 'g\n',
+    openDiff: async (args) => { opened.push(args); },
+  });
+  // 退回 git：before = HEAD，after 缺省（由真实文件提供）
+  assert.deepEqual(opened, [{ path: '/ws/a.ts', before: 'g\n', name: 'a.ts' }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：相对 git HEAD 无改动时不打开空 diff，改为打开文件并提示', async () => {
+  // 改动已提交时 git HEAD 与磁盘一致：空 diff 没有信息量，用户会以为「没效果」
+  const opened: unknown[] = [];
+  const warnings: string[] = [];
+  let diffCalled = false;
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async (p) => { opened.push(p); },
+    showWarning: (m) => { warnings.push(m); },
+    readFileText: async () => 'same\n',
+    readGitOriginal: async () => 'same\n',
+    openDiff: async () => { diffCalled = true; },
+  });
+  assert.equal(diffCalled, false, '无改动时不应打开空 diff');
+  assert.deepEqual(opened, ['/ws/a.ts']);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('没有改动'), `提示应说明无改动，实际：${warnings[0]}`);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：相对路径无基准时给出可执行提示', async () => {
+  // 与 bridgeOpenFile 同口径：说明缺哪个基准、怎么解决，而不是静默无反应
+  const warnings: string[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: 'src/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: (m) => { warnings.push(m); },
+  });
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('src/a.ts'), `提示应含路径，实际：${warnings[0]}`);
+  assert.ok(warnings[0].includes('未打开文件夹'), `提示应说明缺哪个基准，实际：${warnings[0]}`);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：diff 打开抛错时提示，不冒未处理异常', async () => {
+  const warnings: string[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: (m) => { warnings.push(m); },
+    readFileText: async () => 'x',
+    readGitOriginal: async () => 'y',
+    openDiff: async () => { throw new Error('vscode.diff failed'); },
+  });
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('vscode.diff failed'), `提示应含错误摘要，实际：${warnings[0]}`);
+});
+
+test('handleBridgeMessage bridgeCacheSummaryPut：把 summary 写进宿主清单缓存', async () => {
+  // 「本轮改动」清单：页面成功拿到 summary 后交给扩展持久化（重启后回放）
+  const saved: Array<[string, unknown]> = [];
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryPut', key: 's1:7', payload: { turn: 1 } }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    saveCachedSummary: async (k, p) => { saved.push([k, p]); },
+  });
+  assert.deepEqual(saved, [['s1:7', { turn: 1 }]]);
+});
+
+test('handleBridgeMessage bridgeCacheSummaryGet：有缓存回执 payload，无缓存只回执', async () => {
+  const replies: unknown[] = [];
+  const deps = {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    reply: async (m: unknown) => { replies.push(m); },
+    loadCachedSummary: async (k: string) => (k === 's1:7' ? { turn: 1, files: [] } : undefined),
+  };
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryGet', key: 's1:7', requestId: 'r1' }, deps);
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryGet', key: 's1:9', requestId: 'r2' }, deps);
+  assert.equal(replies.length, 2);
+  assert.deepEqual(replies[0], { type: 'bridgeCacheSummaryAck', requestId: 'r1', payload: { turn: 1, files: [] } });
+  assert.deepEqual(replies[1], { type: 'bridgeCacheSummaryAck', requestId: 'r2' });
+});
+
+test('handleBridgeMessage bridgeCacheSummaryGet：未注入缓存依赖也立即回执（bridge 不必等 3s 超时）', async () => {
+  const replies: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeCacheSummaryGet', key: 's1:7', requestId: 'r1' }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    reply: async (m: unknown) => { replies.push(m); },
+  });
+  assert.deepEqual(replies, [{ type: 'bridgeCacheSummaryAck', requestId: 'r1' }]);
+});
+
 test('handleBridgeMessage openFile 打开失败时提示用户', async () => {
   // 假 openTextDocument 抛错 → 应调用 showWarning，文案含解析后的路径与错误摘要，且不抛未处理异常
   const warnings: string[] = [];
