@@ -129,13 +129,13 @@ Everything the extension adds on top of the DSH web UI:
 
 *59-second demo (Chinese): [BV1p8bD6dE18](https://www.bilibili.com/video/BV1p8bD6dE18)*
 
-## 🆕 What's new in 0.5.1
+## 🆕 What's new in 0.5.2
 
-- **Multiple tabs, properly** — every click on the editor-title whale or the status-bar `DSH` opens a new tab; tabs get their own DSH icon.
-- **Status bar from startup** — the `DSH` item appears as soon as the window opens, even before the extension has been used.
-- **Folder-aware context menu** — folders show **Add Folder to DSH Chat** instead of “Add File …”.
-- **References DSH can actually parse** — folders are inserted as `@folder/` and paths with spaces as `@"my dir/file.ts"`, so mentions open and apply correctly.
-- **Status bar opens the editor** — no more jumping to the side bar; it opens a new editor tab.
+- **Add selection to DSH** — select code in the editor and use **Add Selection to DSH**; the panel gets `@path: 10~20`. The line numbers are a hint; the `@` part stays a normal file reference, so clicking it opens the file.
+- **Edited-file cards open a real diff** — click the *Edited N files* card header (single file) or one of its file rows to open a VS Code diff against git `HEAD`; multi-file card headers keep opening DSH's own review.
+- **Tool-row file links open the editor** — file links in chat and trajectory tool rows now open VS Code instead of DSH's preview.
+- **`mailto:` no longer blanks the panel** — e-mail and other external-protocol links are handed to `vscode.env.openExternal`; unknown protocols are blocked instead of navigating the webview.
+- **Stricter loopback proxy** — the local proxy requires a same-authority `Host` (and a matching `Origin` when present), so random web pages can no longer drive DSH sessions.
 
 ## 🕹 Commands
 

@@ -8,6 +8,13 @@ Thanks for your interest in improving DSH for VS Code!
 - **Discuss large changes first.** Open an issue before a new subsystem, a behavior change with multiple valid designs, or a change that touches startup, authentication, the bridge installer or the uninstall hook.
 - **Bug reports and feature requests** go through the issue templates.
 
+## Branches
+
+- `main` — the stable branch. It only receives release merges from the maintainer;
+  do not open pull requests against `main`.
+- `Next` — the development branch. All pull requests (fixes and features) target
+  `Next`; at release time the maintainer merges `Next` into `main`.
+
 ## Development
 
 Requirements: Node.js ≥ 22, VS Code ≥ 1.91, and the `dsh` CLI from
@@ -28,7 +35,7 @@ Press `F5` in VS Code to launch the Extension Development Host.
 
 To keep PRs mergeable without back-and-forth:
 
-- **Branch from the latest `main`** and rebase if `main` moved. Keep the diff minimal.
+- **Branch from the latest `Next`** and target `Next`; rebase if `Next` moved. Keep the diff minimal. Never open a PR against `main`.
 - **Do not bump versions.** Do not change `package.json`, `package-lock.json` or
   `bridge-client/package.json` `version`, and do not change `BRIDGE_VERSION`.
   Releases, tags and version bumps are handled by the maintainer.
@@ -62,8 +69,9 @@ To keep PRs mergeable without back-and-forth:
 
 - The maintainer may ask to split a PR or narrow its scope; please keep the branch
   up to date while it is under review.
-- A PR is merged only when CI is green, the diff is focused, docs/tests are in sync,
-  and no release bookkeeping (version, tag, release date) is included.
+- A PR is merged into `Next` only when CI is green, the diff is focused, docs/tests
+  are in sync, and no release bookkeeping (version, tag, release date) is included.
+  `main` only moves when the maintainer cuts a release from `Next`.
 - For changes that need a Windows check, the maintainer may ship a `X.Y.Z-testN`
   build for manual verification before the final release.
 
