@@ -2,31 +2,57 @@
 name: CI
 
 on:
+  # main 与两条长期分支之外，功能/修复分支的推送也跑一遍，避免等到开 PR 才发现问题
   push:
-    branches: [main]
+    branches: [main, V0.5.2, 'feat/**', 'fix/**']
   pull_request:
+
+# 只读仓库内容；PR 来自 fork 时也不给写权限
+permissions:
+  contents: read
+
+# 同一分支的新提交取消旧任务，省 runner 分钟数
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 扩展宿主是 Node 20（VS Code 1.91）；再覆盖 Node 22，避免本机工具链漂移
+          - os: ubuntu-latest
+            node: 20
+            package: true
+          - os: ubuntu-latest
+            node: 22
+            package: false
+          # Windows 专属路径（.cmd shim、npm-global、launcher 分支）只能在 Windows 上真跑
+          - os: windows-latest
+            node: 20
+            package: false
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
       # 安装依赖：npm ci 要求 package-lock.json 与 package.json 严格一致
       - run: npm ci
       # 类型检查
       - run: npm run typecheck
-      # 单元/集成测试（集成测试在无 dsh 的 runner 上自动跳过）
+      # 单元/集成测试（集成测试在无 dsh 的 runner 上自动跳过；真实 dsh 流程见 e2e.yml）
       - run: npm test
       # 构建扩展入口（npm test 只构建测试，不打 out/extension.js）
       - run: npm run compile
-      # 打包 vsix（产物用于后续发布/手工安装）
-      - run: npx vsce package -o dsh-vscode.vsix
-      # 上传打包产物
-      - uses: actions/upload-artifact@v4
+      # 打包 vsix：只在主矩阵跑一次，避免三份相同产物
+      - if: matrix.package
+        run: npx vsce package -o dsh-vscode.vsix
+      - if: matrix.package
+        uses: actions/upload-artifact@v4
         with:
           name: dsh-vscode-vsix
           path: '*.vsix'
