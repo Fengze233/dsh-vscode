@@ -54,6 +54,32 @@ export function formatMention(target: MentionTarget, root?: string): string | nu
   return /\s/u.test(path) ? `@"${path}"` : `@${path}`;
 }
 
+/**
+ * 生成「选中代码」的引用文本：`@路径: 起~止`（行号 1 基；单行只写一个数字）。
+ *
+ * 冒号后必须留空格：DSH 的 @ 引用以空白为界（user-text-rules 的 `@[^\s]+`），
+ * 写成 `@a.ts:10` 会把 `:10` 一并吞进引用路径、解析不到文件；而 `@a.ts: 10` 里结尾
+ * 的冒号会被规则当作标点剥掉，引用仍是 `@a.ts`，行号作为正文跟在引用后面。
+ *
+ * @param target 被引用的文件；文件夹没有行号语义，调用方不应传
+ * @param startLine 选区首行（1 基）
+ * @param endLine 选区末行（1 基，含）
+ * @returns 引用文本；路径无法表示或行号非法时返回 null
+ */
+export function formatSelectionReference(
+  target: MentionTarget,
+  startLine: number,
+  endLine: number,
+  root?: string,
+): string | null {
+  if (!Number.isInteger(startLine) || !Number.isInteger(endLine)) return null;
+  if (startLine < 1 || endLine < startLine) return null;
+  const mention = formatMention(target, root);
+  if (mention === null) return null;
+  const range = startLine === endLine ? `${startLine}` : `${startLine}~${endLine}`;
+  return `${mention}: ${range}`;
+}
+
 /** 批量生成引用文本；无法表示的路径被跳过（调用方按数量提示） */
 export function formatMentions(targets: readonly MentionTarget[], root?: string): string[] {
   const mentions: string[] = [];
