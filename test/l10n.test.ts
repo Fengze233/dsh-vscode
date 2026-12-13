@@ -53,7 +53,8 @@ test('l10n/bundle.l10n 三份键集一致（清单 l10n 通道）', () => {
 // 该断言在键漂移时会失败——这是"编译期保证不了"的那部分一致性。
 test('i18n 中英文键数一致，且两侧文案均非空', () => {
   const src = readFileSync(join(root, 'src', 'i18n.ts'), 'utf8');
-  const lines = src.split('\n');
+  // Windows 检出是 CRLF：按 \r?\n 切，否则行尾 \r 会让「顶层语言块」正则永远匹配不到
+  const lines = src.split(/\r?\n/);
   // 顶层语言块起始行：缩进两格的 `en: {` / `zh: {`
   const starts: Array<{ lang: string; idx: number }> = [];
   lines.forEach((line, idx) => {
