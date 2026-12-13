@@ -10,9 +10,10 @@ import { createProcessRunner, findInPath, findInPathPosix, resolveDshPackageJson
 import { desktopRootFromShim } from './service/launcher';
 import { ServiceManager, type ManagerOptions } from './service/manager';
 import { DshPanelProvider } from './panel/provider';
+import { DiffViewer } from './panel/diff-view';
 import { StatusBarController } from './statusbar';
 import { resolveWorkspaceRoot } from './workspaceRoot';
-import { formatMentions, type MentionTarget } from './chatMentions';
+import { formatMentions, formatSelectionReference, type MentionTarget } from './chatMentions';
 import { createUrlResolver, handshakeTimeoutMs, bridgeEvalDelayMs, classifyRemote, toLocalhostUrl } from './remote';
 import { createDshProxy, type DshProxy } from './service/proxy';
 import {
@@ -601,9 +602,15 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   }
 
+  // 会话「本轮改动」卡片：VS Code 原生 diff（基线 git HEAD；非 git 工作区回退打开文件）
+  const diffViewer = new DiffViewer();
+  context.subscriptions.push(diffViewer);
+
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean): PanelProviderUiOpts => ({
     authState: () => authSessionState,
+    // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
+    openDiff: (args) => diffViewer.openDiff(args),
     frameBaseOverride: () =>
       authProxyStarted && authSessionState === 'ok' && manager?.getSnapshot().state === 'ready' ? (authProxy?.baseUrl ?? null) : null,
     onAuthUrlSubmit: (url) => void handleAuthUrlSubmit(url),
@@ -852,6 +859,44 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
+  /**
+   * 编辑器右键「将所选内容添加到 DSH 中」：把选区所在文件以 `@路径: 起~止` 插进 DSH 输入框。
+   *
+   * 行号只作正文提示，不改变引用解析：DSH 的 @ 引用只认路径，行号语法不存在，所以
+   * 这里让 @ 部分保持可点击的普通引用（见 formatSelectionReference 的注释）。
+   * 选区结束在行首时那一行其实没被选中（VS Code 常见的跨行选区），需要减掉。
+   */
+  const addSelectionToChat = async (): Promise<void> => {
+    const editor = vscode.window.activeTextEditor;
+    if (editor === undefined || editor.selection.isEmpty) {
+      void vscode.window.showWarningMessage(t('msg.addSelectionEmpty'));
+      return;
+    }
+    // 未命名文档/虚拟文档没有磁盘路径，插入的引用点不开
+    if (editor.document.uri.scheme !== 'file') {
+      void vscode.window.showWarningMessage(t('msg.addToChatFailed'));
+      return;
+    }
+    const { start, end } = editor.selection;
+    const endLine = end.character === 0 && end.line > start.line ? end.line - 1 : end.line;
+    const reference = formatSelectionReference(
+      { path: editor.document.uri.fsPath, isDirectory: false },
+      start.line + 1,
+      endLine + 1,
+      workspaceRootGetter(),
+    );
+    if (reference === null) {
+      void vscode.window.showWarningMessage(t('msg.addToChatFailed'));
+      return;
+    }
+    const provider = activeEditorProvider() ?? openInEditor();
+    if (await provider.insertMentions([reference])) {
+      void vscode.window.showInformationMessage(t('msg.addSelectionOk', { reference }));
+    } else {
+      void vscode.window.showWarningMessage(t('msg.addToChatFailed'));
+    }
+  };
+
   new StatusBarController(manager);
 
   // 服务就绪后启动握手超时（若面板已打开）；并执行会话判定/兑换（自启自动、外部服务→登录引导页）
@@ -890,6 +935,8 @@ export function activate(context: vscode.ExtensionContext): void {
     // 显示「将文件夹添加到 DSH 对话」（v0.5.0 只有一个命令，文件夹上仍写"文件"）。
     vscode.commands.registerCommand('dsh.addToChat', (uri?: vscode.Uri, uris?: vscode.Uri[]) => addToChat(uri, uris)),
     vscode.commands.registerCommand('dsh.addFolderToChat', (uri?: vscode.Uri, uris?: vscode.Uri[]) => addToChat(uri, uris)),
+    // 编辑器右键「将所选内容添加到 DSH 中」：菜单标题是「文件 + 行号范围」引用（v0.5.2）
+    vscode.commands.registerCommand('dsh.addSelectionToChat', () => addSelectionToChat()),
     vscode.commands.registerCommand('dsh.openExternal', () => openExternal()),
     vscode.commands.registerCommand('dsh.restart', () => void manager?.restart()),
     vscode.commands.registerCommand('dsh.stop', () => void manager?.stop()),

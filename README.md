@@ -102,6 +102,7 @@ Everything the extension adds on top of the DSH web UI:
 | 🔐 **No login dance** | The extension captures DSH's one-time launch URL, exchanges it for a 30-day session and serves the panel through a loopback relay. Self-started services need zero manual login. |
 | 📎 **Code context in one right-click** | Files and folders go into the composer as DSH-native `@` references — folders get the trailing slash DSH needs, and paths with spaces are quoted correctly. |
 | 🔗 **Native editor bridge** | File paths open in VS Code, external links open in your browser, copy buttons are routed through the extension host, and undo/redo works inside the embedded composer. |
+| ✂️ **Selection references** | Select code in the editor, right-click → **Add Selection to DSH**: the file goes in as a real `@path` reference followed by the line range (`@path: 10~20`). |
 | 🖼️ **Images without a vision model** | Images are cached in the workspace and sent as file-path references, so an image can still reach the agent. Opt out with `dsh.image.fallback`. |
 | 🌐 **Local, WSL and remote** | WSL works out of the box; SSH Remote, Dev Containers and Codespaces tunnel the panel when `dsh.remote.enabled` is on. |
 | ⚙️ **Plays well with your setup** | Custom profile, port, launch preference (npm / Desktop), executable path, extra args, proxy env, startup timeout and page zoom. |
@@ -128,13 +129,13 @@ Everything the extension adds on top of the DSH web UI:
 
 *59-second demo (Chinese): [BV1p8bD6dE18](https://www.bilibili.com/video/BV1p8bD6dE18)*
 
-## 🆕 What's new in 0.5.1
+## 🆕 What's new in 0.5.2
 
-- **Multiple tabs, properly** — every click on the editor-title whale or the status-bar `DSH` opens a new tab; tabs get their own DSH icon.
-- **Status bar from startup** — the `DSH` item appears as soon as the window opens, even before the extension has been used.
-- **Folder-aware context menu** — folders show **Add Folder to DSH Chat** instead of “Add File …”.
-- **References DSH can actually parse** — folders are inserted as `@folder/` and paths with spaces as `@"my dir/file.ts"`, so mentions open and apply correctly.
-- **Status bar opens the editor** — no more jumping to the side bar; it opens a new editor tab.
+- **Add selection to DSH** — select code in the editor and use **Add Selection to DSH**; the panel gets `@path: 10~20`. The line numbers are a hint; the `@` part stays a normal file reference, so clicking it opens the file.
+- **Edited-file cards open a real diff** — click the *Edited N files* card header (single file) or one of its file rows to open a VS Code diff against git `HEAD`; multi-file card headers keep opening DSH's own review.
+- **Tool-row file links open the editor** — file links in chat and trajectory tool rows now open VS Code instead of DSH's preview.
+- **`mailto:` no longer blanks the panel** — e-mail and other external-protocol links are handed to `vscode.env.openExternal`; unknown protocols are blocked instead of navigating the webview.
+- **Stricter loopback proxy** — the local proxy requires a same-authority `Host` (and a matching `Origin` when present), so random web pages can no longer drive DSH sessions.
 
 ## 🕹 Commands
 
@@ -148,6 +149,7 @@ Everything the extension adds on top of the DSH web UI:
 | `DSH: Open in Editor` | Open a new DSH editor tab (also the title-bar/status-bar click) |
 | `Add File to DSH Chat` | Explorer context menu: insert selected files as `@path` |
 | `Add Folder to DSH Chat` | Explorer context menu: insert selected folders as `@folder/` |
+| `Add Selection to DSH` | Editor context menu (selection only): insert `@path: 10~20` for the selected lines |
 | `DSH: Open in Browser` | Open the DSH page in your system browser |
 | `DSH: Restart Service` | Restart the extension-managed service |
 | `DSH: Stop Service` | Stop the extension-started service |
@@ -282,7 +284,7 @@ Requirements: Node.js ≥ 22, VS Code ≥ 1.91.
 
 ```bash
 npm install
-npm run test          # 359 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
+npm run test          # 383 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
 npm run compile       # builds out/extension.js
 npm run watch         # watch build
 npm run typecheck     # type check

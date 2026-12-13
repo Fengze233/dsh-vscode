@@ -18,10 +18,9 @@ const messages = {
       'Voice input needs a microphone, which VS Code does not allow inside panel webviews. Open DSH in a browser to use it.',
     'panel.remoteDisabled': 'SSH Remote support is disabled. Enable "dsh.remote.enabled" in settings, then reload the window.',
     'panel.openSettings': 'Open Settings',
-    'panel.restart': 'Restart Service',
-    'panel.stop': 'Stop Service',
-    'panel.copyUrl': 'Copy URL',
     'panel.showLogs': 'Show Logs',
+    // VS Code diff 编辑器标题（「本轮改动」卡片：基线 git HEAD）
+    'diff.title': '{name} (DSH changes)',
     // 需要登录引导页（DSH ≥0.1.2 浏览器鉴权，非扩展启动的服务）
     'panel.authTitle': 'DSH requires browser sign-in',
     'panel.authExplain':
@@ -54,14 +53,12 @@ const messages = {
     'status.failed': 'DSH: Failed',
     'status.stopped': 'DSH: Stopped',
     // 辅助侧边栏引导
-    'guide.secondaryTitle': 'DSH: Two Sidebar Entrances',
     'guide.secondaryText':
       'The DSH panel is available from both the Activity Bar and the Secondary Side Bar icons. Click either to open it.',
     'guide.gotIt': 'Got it',
     // 通知
     'info.urlCopied': 'URL copied: {url}',
     'info.notReady': 'DSH service is not ready yet.',
-    'info.stopped': 'DSH service stopped.',
     'msg.portFallback':
       'Port {port} is occupied by another program. Temporarily using port {fallback} for this session (your dsh.port setting is unchanged).',
     'msg.logsCopied': 'DSH logs copied to the clipboard. Paste them into your bug report.',
@@ -70,6 +67,9 @@ const messages = {
     'msg.addToChatOk': 'Added {count} file(s) to the DSH chat input.',
     'msg.addToChatFailed':
       'Could not add the file to DSH chat. Make sure the DSH panel is open (and the bridge is enabled), then try again.',
+    // 编辑器右键「DSH → 将所选内容添加到 DSH 中」
+    'msg.addSelectionEmpty': 'Select code in the editor first.',
+    'msg.addSelectionOk': 'Inserted {reference} into the DSH chat input.',
     // 桥接状态与警告
     'bridge.warnDegraded':
       'DSH bridge is not active. These features are unavailable: 1) click links to open in browser 2) click file paths to open in VS Code. You can retry installing the bridge or silence this warning.',
@@ -91,10 +91,9 @@ const messages = {
     'panel.micHint': '面板内无法使用麦克风（VS Code 的 webview 限制）；语音输入请用「在浏览器中打开」。',
     'panel.remoteDisabled': 'SSH Remote 支持未开启。请在设置中开启 "dsh.remote.enabled" 后重载窗口。',
     'panel.openSettings': '打开设置',
-    'panel.restart': '重启服务',
-    'panel.stop': '停止服务',
-    'panel.copyUrl': '复制网址',
     'panel.showLogs': '查看日志',
+    // VS Code diff 编辑器标题（「本轮改动」卡片：基线 git HEAD）
+    'diff.title': '{name}（DSH 改动）',
     // 需要登录引导页（DSH ≥0.1.2 浏览器鉴权，非扩展启动的服务）
     'panel.authTitle': 'DSH 需要浏览器登录',
     'panel.authExplain':
@@ -124,13 +123,11 @@ const messages = {
     'status.stopping': 'DSH: 正在停止',
     'status.failed': 'DSH: 失败',
     'status.stopped': 'DSH: 已停止',
-    'guide.secondaryTitle': 'DSH：双侧栏入口',
     'guide.secondaryText':
       'DSH 面板可通过左侧活动栏或右侧辅助侧边栏的 DSH 图标打开，点击任意一个即可使用。',
     'guide.gotIt': '知道了',
     'info.urlCopied': '已复制网址：{url}',
     'info.notReady': 'DSH 服务尚未就绪。',
-    'info.stopped': 'DSH 服务已停止。',
     'msg.portFallback':
       '端口 {port} 被其他程序占用，本次会话临时改用端口 {fallback}（dsh.port 设置未更改，重启 VS Code 后恢复）。',
     'msg.logsCopied': 'DSH 日志已复制到剪贴板，请粘贴到问题报告中。',
@@ -138,6 +135,9 @@ const messages = {
     // 资源管理器右键「DSH → 添加到对话」
     'msg.addToChatOk': '已把 {count} 个文件插入 DSH 输入框。',
     'msg.addToChatFailed': '未能添加到 DSH 对话：请先打开 DSH 面板（并确认桥接已启用）后重试。',
+    // 编辑器右键「DSH → 将所选内容添加到 DSH 中」
+    'msg.addSelectionEmpty': '请先在编辑器里选中要添加的代码。',
+    'msg.addSelectionOk': '已把 {reference} 插入 DSH 输入框。',
     'bridge.warnDegraded':
       'DSH 桥接未生效，以下功能不可用：①点击链接跳转浏览器 ②点击文件路径在 VS Code 打开。可重试安装桥接，或不再显示本警告。',
     'bridge.retryNow': '重试安装',

@@ -15,6 +15,8 @@ export type PanelMessage =
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
   | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
+  /** 「本轮改动」卡片：用 VS Code diff 打开（扩展侧以 git HEAD 为基线，非 git 工作区回退打开文件） */
+  | { type: 'bridgeOpenDiff'; path: string; cwd?: string; missReason?: string }
   | { type: 'bridgeCopyText'; text: string; requestId: string }
   | { type: 'bridgeReadText'; requestId: string }
   | { type: 'bridgeReadTextAck'; requestId: string; ok: boolean; text?: string }
@@ -259,6 +261,15 @@ if (iframeEl) {
     if (d && d.kind === 'openFile' && typeof d.path === 'string') {
       vscode.postMessage({
         type: 'bridgeOpenFile', path: d.path,
+        cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
+        missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
+      });
+      return;
+    }
+    // 打开改动：转发给扩展 → VS Code diff（基线 git HEAD；非 git 工作区回退打开文件）
+    if (d && d.kind === 'openDiff' && typeof d.path === 'string') {
+      vscode.postMessage({
+        type: 'bridgeOpenDiff', path: d.path,
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
       });

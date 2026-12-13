@@ -5,6 +5,24 @@ import assert from 'node:assert/strict';
 import { runUninstallHook, shouldRunUninstall } from '../src/uninstall';
 import type { InstallerFs } from '../src/bridge/installer';
 
+import { join, resolve } from 'node:path';
+
+// 跨平台绝对路径：Windows 上 isAbsolute('/x') 为假、join 产出反斜杠，
+// 而 runUninstallHook 内部用 join(dshHome, 'profiles') 拼路径，断言必须同样构造。
+const HOME = resolve('/home/u');
+const DSH_HOME = join(HOME, '.dsh');
+const PROFILES = join(DSH_HOME, 'profiles');
+const WEB_PROFILE = join(PROFILES, 'web');
+const LINKED = join(PROFILES, 'linked');
+const EXT_SRC = join(resolve('/ext'), 'bridge-client');
+const OUTSIDE_DIR = resolve('/outside');
+const OUTSIDE_PATCH = join(OUTSIDE_DIR, 'cordis.patch.yml');
+
+// mock fs 用字符串当键：Windows 上生产路径是反斜杠，目录前缀判断两种都要认。
+const SEP = process.platform === 'win32' ? '\\' : '/';
+const under = (entry: string, dir: string): boolean => entry.startsWith(dir + '/') || entry.startsWith(dir + SEP);
+const relOf = (entry: string, dir: string): string => entry.slice(dir.length + 1);
+
 /** 内存 fs：files 为路径→内容，dirs 为目录集合，symlinks 记录「哪条路径是符号链接」 */
 function makeMemFs(init: Record<string, string>, symlinks: string[] = []): InstallerFs & { written: string[] } {
   const files = new Map(Object.entries(init));
@@ -25,65 +43,65 @@ function makeMemFs(init: Record<string, string>, symlinks: string[] = []): Insta
     mkdir: (p) => { dirs.add(p); },
     copyDir: (src, dest) => {
       dirs.add(dest);
-      files.set(`${dest}/package.json`, `{"name":"dsh-vscode-bridge","copied":"${src}"}`);
+      files.set(join(dest, 'package.json'), `{"name":"dsh-vscode-bridge","copied":"${src}"}`);
     },
-    rmDir: (p) => { dirs.delete(p); for (const k of [...files.keys()]) if (k.startsWith(`${p}/`)) files.delete(k); },
+    // 目录前缀判断兼容两种分隔符：Windows 上生产代码用 join 拼出反斜杠路径
+    rmDir: (p) => { dirs.delete(p); for (const k of [...files.keys()]) if (under(k, p)) files.delete(k); },
     readdir: (p) => [...new Set([...files.keys(), ...dirs, ...linkSet]
-      .filter((entry) => entry.startsWith(`${p}/`))
-      .map((entry) => entry.slice(p.length + 1).split('/')[0]))],
+      .filter((entry) => under(entry, p))
+      .map((entry) => relOf(entry, p).split(/[\\/]/)[0]))],
     isSymlink: (p) => linkSet.has(p),
     readFileRaw: (p: string) => files.get(p),
   } as InstallerFs & { written: string[]; readFileRaw(p: string): string | undefined };
 }
 
 const MARK = '# dsh-vscode-bridge: begin';
-const OUTSIDE_PATCH = '/outside/cordis.patch.yml';
 
 test('卸载钩子不使用符号链接 profile：$DSH_HOME 之外的 cordis.patch.yml 不被改写', () => {
   const outsideContent = `${MARK}\n- id: dsh-vscode-bridge\n`;
-  const fs = makeMemFs({ [OUTSIDE_PATCH]: outsideContent }, ['/home/u/.dsh/profiles/linked']);
-  fs.mkdir('/home/u/.dsh/profiles');
+  const fs = makeMemFs({ [OUTSIDE_PATCH]: outsideContent }, [LINKED]);
+  fs.mkdir(PROFILES);
   runUninstallHook({
-    dshHome: '/home/u/.dsh',
-    bridgeSourceDir: '/ext/bridge-client',
+    dshHome: DSH_HOME,
+    bridgeSourceDir: EXT_SRC,
     fs,
     // 注入 realpath：把符号链接解析到 $DSH_HOME 之外
-    realpath: (p) => (p === '/home/u/.dsh/profiles/linked' ? '/outside' : p),
+    realpath: (p) => (p === LINKED ? OUTSIDE_DIR : p),
   });
   assert.equal(fs.readFile(OUTSIDE_PATCH), outsideContent, '外部文件必须原样保留');
   assert.deepEqual(fs.written, [], '不允许对外部路径做任何写入');
 });
 
 test('卸载钩子跳过非法 profile 名（路径穿越形态）', () => {
-  const evil = '/home/u/.dsh/profiles/../evil/cordis.patch.yml';
+  const evil = `${PROFILES}/../evil/cordis.patch.yml`;
   const fs = makeMemFs({ [evil]: `${MARK}\n` });
-  fs.mkdir('/home/u/.dsh/profiles');
-  runUninstallHook({ dshHome: '/home/u/.dsh', bridgeSourceDir: '/ext/bridge-client', fs });
+  fs.mkdir(PROFILES);
+  runUninstallHook({ dshHome: DSH_HOME, bridgeSourceDir: EXT_SRC, fs });
   assert.equal(fs.readFile(evil), `${MARK}\n`, '非法名条目不参与清理');
 });
 
 test('卸载钩子跳过 realpath 越界的 profile（双保险，不依赖 isSymlink 是否实现）', () => {
-  const patch = '/home/u/.dsh/profiles/linked/cordis.patch.yml';
+  const patch = join(LINKED, 'cordis.patch.yml');
   const fs = makeMemFs({ [patch]: `${MARK}\n` });
-  fs.mkdir('/home/u/.dsh/profiles');
+  fs.mkdir(PROFILES);
   // 故意不提供 isSymlink（模拟旧 fs 实现）：只靠 realpath 校验也要挡住
   delete (fs as { isSymlink?: unknown }).isSymlink;
   runUninstallHook({
-    dshHome: '/home/u/.dsh',
-    bridgeSourceDir: '/ext/bridge-client',
+    dshHome: DSH_HOME,
+    bridgeSourceDir: EXT_SRC,
     fs,
-    realpath: (p) => (p.startsWith('/home/u/.dsh/profiles/linked') ? p.replace('/home/u/.dsh/profiles/linked', '/outside') : p),
+    realpath: (p) => (p.startsWith(LINKED) ? join(OUTSIDE_DIR, p.slice(LINKED.length)) : p),
   });
   assert.deepEqual(fs.written, [], '越界条目不参与清理');
 });
 
 test('卸载钩子照常清理合法 profile 的桥接条目与目录', () => {
-  const patch = '/home/u/.dsh/profiles/web/cordis.patch.yml';
+  const patch = join(WEB_PROFILE, 'cordis.patch.yml');
   const original = `# 用户自己的内容\n${MARK}\n- id: dsh-vscode-bridge\n# dsh-vscode-bridge: end\n`;
   const fs = makeMemFs({ [patch]: original });
-  fs.mkdir('/home/u/.dsh/profiles');
-  fs.mkdir('/home/u/.dsh/profiles/web');
-  runUninstallHook({ dshHome: '/home/u/.dsh', bridgeSourceDir: '/ext/bridge-client', fs });
+  fs.mkdir(PROFILES);
+  fs.mkdir(WEB_PROFILE);
+  runUninstallHook({ dshHome: DSH_HOME, bridgeSourceDir: EXT_SRC, fs });
   const after = fs.readFile(patch);
   assert.ok(!after.includes(MARK), '桥接标记段应被删除');
   assert.ok(after.includes('# 用户自己的内容'), '用户内容必须保留');
@@ -112,6 +130,9 @@ test('Windows 形态路径：合法 profile 照常清理，越界链接仍被挡
   const patch = `${home}\\profiles\\web\\cordis.patch.yml`;
   const fs = makeMemFs({ [patch]: `# 用户内容\n${MARK}\n# dsh-vscode-bridge: end\n` });
   fs.mkdir(`${home}\\profiles`);
+  // 真实环境里 profile 目录一定存在（patch 文件就在其中）；内存 fs 需要显式建目录，
+  // 否则 detectProfileDir 的 exists 检查为假、卸载直接早退
+  fs.mkdir(`${home}\\profiles\\web`);
   runUninstallHook({
     dshHome: home,
     bridgeSourceDir: 'C:\\ext\\bridge-client',

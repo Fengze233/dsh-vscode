@@ -14,6 +14,17 @@ import {
   type SpawnFn,
 } from '../src/service/process';
 
+import { join } from 'node:path';
+
+// 被查找的候选路径由生产代码用 path.join 拼出，断言必须用同样的分隔符，
+// 否则 Windows 上 '\usr\local\bin\dsh' 与 '/usr/local/bin/dsh' 永远不相等。
+const DSH_BIN = join('/usr/local/bin', 'dsh');
+const NODE_BIN = join('/opt/node/bin', 'node');
+const DSH_DIR = join('/usr/local/lib/node_modules/@deepseek-ai/dsh');
+const BIN_JS = join(DSH_DIR, 'lib', 'bin.js');
+const PKG_JSON = join(DSH_DIR, 'package.json');
+const SHIM = join('/usr/local/bin', 'dsh');
+
 /** 假子进程：记录 kill 调用、可手动触发 exit/error 事件 */
 class FakeChild implements ChildProcessLike {
   pid = 1234;
@@ -400,31 +411,31 @@ test('startDsh 默认追加 --no-open，openInBrowser=true 时不追加（v0.3.0
 
 
 test('findInPathPosix：按 ":" 分隔查找，命中返回完整路径，未命中返回 null', () => {
-  const fsSet = new Set(['/usr/local/bin/dsh', '/opt/node/bin/node']);
+  const fsSet = new Set([DSH_BIN, NODE_BIN]);
   const exists = (p: string) => fsSet.has(p);
-  assert.equal(findInPathPosix('dsh', '/usr/bin:/usr/local/bin', exists), '/usr/local/bin/dsh');
+  assert.equal(findInPathPosix('dsh', '/usr/bin:/usr/local/bin', exists), DSH_BIN);
   assert.equal(findInPathPosix('dsh', '/usr/bin:/opt/bin', exists), null);
   assert.equal(findInPathPosix('dsh', undefined, exists), null);
   // 空条目（PATH 首尾/连续分隔符产生）应跳过而不报错
-  assert.equal(findInPathPosix('dsh', '::/usr/local/bin:', exists), '/usr/local/bin/dsh');
+  assert.equal(findInPathPosix('dsh', '::/usr/local/bin:', exists), DSH_BIN);
 });
 
 test('resolveDshPackageJsonPath：bin.js 直配 / 符号链接解析 / 向上查找 三种布局', () => {
   // ① 显式 executablePath 指向 bin.js
-  const binJs = '/usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js';
-  const pkg = '/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json';
+  const binJs = BIN_JS;
+  const pkg = PKG_JSON;
   const exists1 = (p: string) => p === pkg;
   assert.equal(resolveDshPackageJsonPath(binJs, 'linux', () => binJs, exists1), pkg);
 
   // ② npm 全局 shim 是符号链接 → realpath 指向 bin.js
-  const shim = '/usr/local/bin/dsh';
+  const shim = SHIM;
   assert.equal(resolveDshPackageJsonPath(shim, 'linux', () => binJs, exists1), pkg);
 
   // ③ 无符号链接信息（realpath 抛错）→ 从 shim 目录向上找 node_modules
-  const exists3 = (p: string) => p === '/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json';
+  const exists3 = (p: string) => p === PKG_JSON;
   assert.equal(
-    resolveDshPackageJsonPath('/usr/local/bin/dsh', 'linux', () => { throw new Error('no link'); }, exists3),
-    '/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json',
+    resolveDshPackageJsonPath(SHIM, 'linux', () => { throw new Error('no link'); }, exists3),
+    PKG_JSON,
   );
 
   // ④ 裸命令名/空串无法定位
@@ -432,7 +443,7 @@ test('resolveDshPackageJsonPath：bin.js 直配 / 符号链接解析 / 向上查
   assert.equal(resolveDshPackageJsonPath('', 'linux', () => '', () => true), null);
 
   // ⑤ 全部探测失败 → null（调用方按版本未知处理，不猜测）
-  assert.equal(resolveDshPackageJsonPath('/usr/local/bin/dsh', 'linux', () => { throw new Error('x'); }, () => false), null);
+  assert.equal(resolveDshPackageJsonPath(SHIM, 'linux', () => { throw new Error('x'); }, () => false), null);
 });
 
 // ——— issue #18：向 DSH 子进程注入额外环境变量 ———
@@ -450,8 +461,9 @@ test('startDsh 传 env：与父进程环境合并（父进程变量保留），�
   const env = calls[0].env as Record<string, string> | undefined;
   assert.ok(env, '传了 env 时应给 spawn 提供 env');
   assert.equal(env.NODE_OPTIONS, '--use-env-proxy');
-  // 父进程原有变量必须保留（生产里 process.env.PATH 尤其关键）
-  assert.equal(env.PATH, process.env.PATH);
+  // 父进程原有变量必须保留（生产里 PATH 尤其关键）；Windows 的键名是 Path，按实际键查找
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+  assert.equal(env[pathKey], process.env[pathKey]);
 });
 
 test('startDsh 未传 env 或传空对象：不给 spawn 提供 env 键（保持完全继承的既有行为）', () => {

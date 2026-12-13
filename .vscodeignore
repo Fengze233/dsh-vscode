@@ -1,4 +1,7 @@
 .vscode/**
+# 扩展入口已由 esbuild 全量打包（out/extension.js 无运行时依赖）；node_modules 里
+# 只剩 devDependencies，个别本地调试包会被 vsce 误当生产依赖打包（实测 850 个文件）
+node_modules/**
 .superpowers/**
 .github/**
 src/**

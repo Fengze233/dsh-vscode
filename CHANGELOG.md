@@ -1,3 +1,46 @@
+## [0.5.2] - 2026-12-13
+
+### 新增
+
+- **编辑器右键「将所选内容添加到 DSH 中」**：在编辑器里选中代码后，从右键菜单把选区所在文件以
+  `@路径: 起~止` 插入 DSH 输入框（行号 1 基，单行只写一个数字；跨行选区的结束位置在行首时不包含该行）。
+  行号只是正文提示，`@` 部分仍是普通文件引用；**冒号后必须留空格**——DSH 的 @ 引用以空白为界，写成
+  `@a.ts:10` 会把 `:10` 一并当成路径、引用直接失效。命令标题随 VS Code 语言本地化
+  （英文 `Add Selection to DSH`），右键菜单只在有选中内容时出现。
+- **「本轮改动」卡片用 VS Code 原生 diff 打开**：会话里的 `Edited N files` 卡片（DSH 的
+  `ChangedFiles`）原先点击文件行/单文件卡头会打开 DSH 内置的右侧 review 面板。现在改为用
+  VS Code 的 diff 编辑器打开：基线取 git `HEAD` 版本（新增文件为空白），改后侧直接用磁盘上的
+  文件；非 git 工作区 / 二进制文件回退为直接打开文件。文件路径取自按钮 `aria-describedby`
+  指向的隐藏 span（DSH 0.2.2-rc.5 产物实证）。多文件卡头没有 `aria-describedby`（打开的是整轮
+  review），保持 DSH 行为。
+- **工具行里的文件链接在 VS Code 打开**：chat 处理过程 / trajectory 行的文件链接
+  （`ToolRow` 的 `fileLink` / `fileTargetLink` 按钮）原先走 DSH 自己的文件预览，现在纳入
+  `FILE_ENTRY_SELECTOR` 统一转发 `openFile`，与点 markdown 文件名 / 交付卡片一致。
+
+### 修复
+
+- **Windows 短路径下 diff 基线误判（CI 发现）**：`git rev-parse` 可能返回 8.3 短名
+  （`RUNNER~1`），与完整路径直接比较会得出「仓库外」，diff 退化为普通打开；现在两边
+  先 `realpath` 再比较。
+- **本地代办代理补上浏览器侧来源校验（安全审计）**：代理会向本机随机端口注入 30 天会话
+  cookie，此前任何网页只要能请求到该端口（端口扫描 + DNS rebinding，或跨站请求）就能驱动
+  DSH 会话。现在入站请求的 Host 必须是代理自身的回环 authority（`127.0.0.1:<port>` /
+  `localhost:<port>`），携带 Origin 时必须同源，否则 403；WebSocket 升级走同一校验。
+  非浏览器本机进程通常不带 Origin，行为不变（威胁模型仍与 README 一致）。
+- **点击会话里的邮箱地址（`mailto:`）后整个面板空白（0.5.1 反馈）**：DSH 前端只给 http(s)
+  链接挂 `target="_blank"` 与 onClick 处理器，`mailto:` 等其它协议就是普通 `<a href>`，点击会让
+  webview 里的 iframe 自己导航到外部协议；VS Code 无法处理外部协议，导航失败后 iframe 停在空白页
+  （只能重启服务恢复）。现在桥接的点击拦截把 `mailto:` 列入白名单并转发
+  `vscode.env.openExternal`（交给系统邮件客户端）；其它未列入白名单的显式协议
+  （`tel:` / `file:` / `javascript:` 等）一律 `preventDefault`，不再让 iframe 自己导航。
+  扩展侧的协议双重校验同步放行 `mailto:`。
+
+### 测试
+
+测试用例共 383 个；本地验证 380 个通过、3 个按环境门控跳过（Windows 专属用例 1 个 +
+需要可写 DSH_HOME 的真实 dsh 集成用例 2 个）。CI 兼容矩阵在 Ubuntu 与 Windows 上跑全量测试
+（Windows 侧 381 通过 / 2 跳过）。
+
 ## [0.5.1] - 2026-11-28
 
 ### 新增

@@ -10,6 +10,11 @@ export const workspace = {
     get: () => undefined,
   }),
   onDidChangeConfiguration: (_cb: (event: ConfigurationChangeEvent) => void) => ({ dispose: () => {} }),
+  // DiffViewer（会话「本轮改动」卡片的 VS Code diff）在激活时注册虚拟文档提供者
+  registerTextDocumentContentProvider: (
+    _scheme: string,
+    _provider: { provideTextDocumentContent: (uri: unknown) => string },
+  ) => ({ dispose: () => {} }),
 };
 
 export const window = {
@@ -47,6 +52,12 @@ export class ThemeColor {
 export const Uri = {
   file: (p: string) => ({ fsPath: p }),
   parse: (s: string) => ({ toString: () => s }),
+  // DiffViewer 用 Uri.from 构造 `dsh-diff:` 虚拟文档
+  from: (parts: { scheme: string; path: string }) => ({
+    scheme: parts.scheme,
+    path: parts.path,
+    toString: () => `${parts.scheme}:${parts.path}`,
+  }),
 };
 
 export default { workspace, window, env, commands, Uri };
