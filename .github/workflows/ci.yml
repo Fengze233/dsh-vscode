@@ -41,9 +41,9 @@ jobs:
           name: dsh-vscode-vsix
           path: '*.vsix'
 
-  # 兼容矩阵：扩展宿主实际是 Node 20（VS Code 1.91），Node 20 跑全量测试；
-  # Windows 目前只验证构建——现有测试夹具大量使用 POSIX 路径字面量（mock fs 以字符串
-  # 作键），尚不可移植，待测试夹具改造后再纳入 Windows 测试。
+  # 兼容矩阵：扩展宿主实际是 Node 20（VS Code 1.91）。测试夹具已改为用 path.join
+  # 构造路径（Windows 上 isAbsolute('/x') 为假、分隔符也不同），两个平台都跑全量测试，
+  # 覆盖 Windows 专属逻辑（npm shim、AppData 布局、.cmd 调用等）。
   compat:
     strategy:
       fail-fast: false
@@ -51,10 +51,8 @@ jobs:
         include:
           - os: ubuntu-latest
             node: 20
-            test: true
           - os: windows-latest
             node: 20
-            test: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +62,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - if: matrix.test
-        run: npm test
-      - if: ${{ !matrix.test }}
-        run: npm run compile
+      - run: npm test
+      - run: npm run compile
