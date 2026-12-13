@@ -130,6 +130,9 @@ test('Windows 形态路径：合法 profile 照常清理，越界链接仍被挡
   const patch = `${home}\\profiles\\web\\cordis.patch.yml`;
   const fs = makeMemFs({ [patch]: `# 用户内容\n${MARK}\n# dsh-vscode-bridge: end\n` });
   fs.mkdir(`${home}\\profiles`);
+  // 真实环境里 profile 目录一定存在（patch 文件就在其中）；内存 fs 需要显式建目录，
+  // 否则 detectProfileDir 的 exists 检查为假、卸载直接早退
+  fs.mkdir(`${home}\\profiles\\web`);
   runUninstallHook({
     dshHome: home,
     bridgeSourceDir: 'C:\\ext\\bridge-client',
