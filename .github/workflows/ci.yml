@@ -2,11 +2,22 @@
 name: CI
 
 on:
+  # main 与两条长期分支之外，功能/修复分支的推送也跑一遍，避免等到开 PR 才发现问题
   push:
-    branches: [main]
+    branches: [main, V0.5.2, 'feat/**', 'fix/**']
   pull_request:
 
+# 只读仓库内容；PR 来自 fork 时也不给写权限
+permissions:
+  contents: read
+
+# 同一分支的新提交取消旧任务，省 runner 分钟数
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # 主检查：名字必须保持 build —— main 的分支保护要求同名状态检查才能合并
   build:
     runs-on: ubuntu-latest
     steps:
@@ -19,14 +30,41 @@ jobs:
       - run: npm ci
       # 类型检查
       - run: npm run typecheck
-      # 单元/集成测试（集成测试在无 dsh 的 runner 上自动跳过）
+      # 单元/集成测试（集成测试在无 dsh 的 runner 上自动跳过；真实 dsh 流程见 e2e.yml）
       - run: npm test
       # 构建扩展入口（npm test 只构建测试，不打 out/extension.js）
       - run: npm run compile
       # 打包 vsix（产物用于后续发布/手工安装）
       - run: npx vsce package -o dsh-vscode.vsix
-      # 上传打包产物
       - uses: actions/upload-artifact@v4
         with:
           name: dsh-vscode-vsix
           path: '*.vsix'
+
+  # 兼容矩阵：扩展宿主实际是 Node 20（VS Code 1.91），Node 20 跑全量测试；
+  # Windows 目前只验证构建——现有测试夹具大量使用 POSIX 路径字面量（mock fs 以字符串
+  # 作键），尚不可移植，待测试夹具改造后再纳入 Windows 测试。
+  compat:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 20
+            test: true
+          - os: windows-latest
+            node: 20
+            test: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - if: matrix.test
+        run: npm test
+      - if: ${{ !matrix.test }}
+        run: npm run compile

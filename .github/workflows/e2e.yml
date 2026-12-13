@@ -1,0 +1,34 @@
+# 夜间 E2E：真实 dsh web（PR 上的集成测试因 DSH_HOME 门槛自动跳过，这里补上）
+name: E2E (real dsh web)
+
+on:
+  schedule:
+    # 每天 03:17 UTC（北京时间 11:17），避开整点排队
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # 安装最新 dsh：真实服务启动 + 鉴权会话的测试依赖它
+      - run: npm install -g @deepseek-ai/dsh
+      - name: Run full suite against real dsh web
+        # 测试用工作区内的干净 HOME/DSH_HOME，避免依赖 runner 的用户目录权限
+        run: |
+          mkdir -p .dsh-e2e-home
+          HOME="$PWD/.dsh-e2e-home" DSH_HOME="$PWD/.dsh-e2e-home" npm test

@@ -21,6 +21,10 @@
 // DSH ≤0.1.1（127.0.0.1:3080 裸服务、无任何鉴权）相同或更窄（随机端口需先扫描），
 // 不劣于被替代的旧架构；0.1.2 的鉴权主要防护对象是「网络暴露与跨站浏览器上下文」，
 // 本代理未重新引入网络暴露。跨用户加固（每次激活的共享密钥/请求来源校验）如需可后续追加。
+//
+// 浏览器侧防线（审计补丁）：Host 必须是本代理回环 authority、携带 Origin 时必须同源，
+// 否则一律 403。这样恶意网页的 DNS rebinding（Host 是攻击者域名）与跨站 CSRF（Origin 是
+// 外部站点）都进不来；非浏览器本机进程通常不带 Origin，仍按上面的威胁模型评估。
 import http from 'node:http';
 import type { Socket } from 'node:net';
 
@@ -73,6 +77,35 @@ const STRIP_REQUEST_HEADERS = new Set([
 /** 响应头中剥离的字段：set-cookie 不落 iframe jar（见头注释）；connection 等 hop-by-hop 由本层管理 */
 const STRIP_RESPONSE_HEADERS = new Set(['set-cookie', 'connection', 'keep-alive', 'transfer-encoding']);
 
+/**
+ * 面板请求来源校验（防浏览器侧 CSRF / DNS rebinding）。
+ *
+ * 代理在本机随机端口注入 30 天会话 cookie，浏览器里任何网页只要能把请求发到该端口，
+ * 就等价于拿到面板权限。两个必须成立的约束：
+ * 1. Host 必须是「127.0.0.1:<代理端口>」或「localhost:<代理端口>」——DNS rebinding 的攻击页
+ *    发来的 Host 是攻击者域名，直接拒绝；错误 Host 的健康检查/反向代理也会被挡。
+ * 2. 携带 Origin 的请求必须与面板同源——浏览器跨站请求会带外部 Origin；本机非浏览器
+ *    客户端通常不带 Origin，放行。
+ * @param req 入站请求（http 请求与 WebSocket 升级共用）
+ * @param port 代理已监听的端口；<=0 表示尚未就绪，一律拒绝
+ */
+export function isPanelRequest(req: http.IncomingMessage, port: number): boolean {
+  if (!Number.isInteger(port) || port <= 0) return false;
+  const allowed = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  const host = (req.headers.host ?? '').toLowerCase();
+  if (!allowed.has(host)) return false;
+  const origin = req.headers.origin;
+  if (origin === undefined) return true;
+  try {
+    const u = new URL(origin);
+    // 代理只承载 http 面板：https 等其它 scheme 的 Origin 不可能是本面板
+    if (u.protocol !== 'http:') return false;
+    return allowed.has(u.host.toLowerCase());
+  } catch {
+    return false; // Origin 不是合法 URL：按不可信处理
+  }
+}
+
 /** 上游请求选项构造（host/port/path/headers 统一出口，测试注入用） */
 export function buildUpstreamRequest(
   req: http.IncomingMessage,
@@ -123,6 +156,11 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
   const upgradeClients = new Set<Socket>();
 
   const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+    if (!isPanelRequest(req, state.port)) {
+      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('403：仅允许本机 VS Code 面板访问 DSH 代办。');
+      return;
+    }
     const target = deps.getTarget();
     if (target === null) {
       res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
@@ -151,6 +189,10 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
   };
 
   const handleUpgrade = (req: http.IncomingMessage, clientSocket: Socket, head: Buffer): void => {
+    if (!isPanelRequest(req, state.port)) {
+      clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
     upgradeClients.add(clientSocket);
     clientSocket.on('close', () => upgradeClients.delete(clientSocket));
     const target = deps.getTarget();

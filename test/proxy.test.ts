@@ -229,7 +229,7 @@ test('WebSocket 升级透传（101 + 双向数据）', async () => {
     const result = await new Promise<string>((resolve, reject) => {
       const sock = net.connect(Number(proxyPort), '127.0.0.1', () => {
         sock.write(
-          'GET /ws HTTP/1.1\r\nHost: 127.0.0.1:1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+          `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${proxyPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
         );
       });
       let buf = '';
@@ -252,6 +252,124 @@ test('WebSocket 升级透传（101 + 双向数据）', async () => {
     });
     assert.ok(result.includes('101 Switching Protocols'), '代理应透传 101');
     assert.ok(result.includes('ping-echo'), '升级后的双向数据应透传');
+  } finally {
+    await proxy.stop();
+    closeUp(up);
+  }
+});
+
+// —— 安全回归（审计 P0）：浏览器侧 CSRF / DNS rebinding 防线 ——
+// 代理注入了 30 天会话 cookie，浏览器里任何网页只要能把请求发到该端口，就等价拿到面板权限。
+
+test('Host 非本代理回环 authority → 403，且请求不触达上游（防 DNS rebinding）', async () => {
+  const up = await serveUpstream((_req, res) => {
+    res.writeHead(200);
+    res.end('upstream');
+  });
+  const { proxy, base } = await startProxy(() => ({ url: `http://127.0.0.1:${up.port}`, cookie: 'dsh-auth-x=v1' }));
+  const proxyPort = new URL(base).port;
+  try {
+    // DNS rebinding 的攻击页发来的 Host 是攻击者域名，不可能等于代理 authority
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { hostname: '127.0.0.1', port: Number(proxyPort), path: '/', headers: { host: `evil.example:${proxyPort}` } },
+        (res) => { res.resume(); resolve(res.statusCode ?? 0); },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(status, 403);
+    assert.equal(up.seen.length, 0, '非法 Host 的请求不得转发到 DSH');
+  } finally {
+    await proxy.stop();
+    closeUp(up);
+  }
+});
+
+test('Origin 为外部站点 → 403（防跨站 CSRF）；同源 Origin 放行', async () => {
+  const up = await serveUpstream((_req, res) => {
+    res.writeHead(200);
+    res.end('ok');
+  });
+  const { proxy, base } = await startProxy(() => ({ url: `http://127.0.0.1:${up.port}` }));
+  const proxyPort = new URL(base).port;
+  const request = (origin: string): Promise<number> => new Promise((resolve, reject) => {
+    const req = http.request(
+      { hostname: '127.0.0.1', port: Number(proxyPort), path: '/api/x', method: 'POST', headers: { origin } },
+      (res) => { res.resume(); resolve(res.statusCode ?? 0); },
+    );
+    req.on('error', reject);
+    req.end('{}');
+  });
+  try {
+    assert.equal(await request('https://evil.example'), 403, '外部 Origin 必须拒绝');
+    assert.equal(await request(base.slice(0, -1)), 200, '同源 Origin 放行');
+  } finally {
+    await proxy.stop();
+    closeUp(up);
+  }
+});
+
+test('localhost 形式的面板 authority 放行', async () => {
+  const up = await serveUpstream((_req, res) => {
+    res.writeHead(200);
+    res.end('ok');
+  });
+  const { proxy, base } = await startProxy(() => ({ url: `http://127.0.0.1:${up.port}` }));
+  const proxyPort = new URL(base).port;
+  try {
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { hostname: '127.0.0.1', port: Number(proxyPort), path: '/', headers: { host: `localhost:${proxyPort}` } },
+        (res) => { res.resume(); resolve(res.statusCode ?? 0); },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(status, 200);
+    assert.equal(up.seen.length, 1);
+  } finally {
+    await proxy.stop();
+    closeUp(up);
+  }
+});
+
+test('WebSocket 升级 Host 非法 → 403，且不触达上游', async () => {
+  let upgraded = 0;
+  const up = await serveUpstream(() => {}, (_req, socket) => {
+    upgraded += 1;
+    socket.destroy();
+  });
+  const { proxy, base } = await startProxy(() => ({ url: `http://127.0.0.1:${up.port}` }));
+  const proxyPort = new URL(base).port;
+  try {
+    const text = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(Number(proxyPort), '127.0.0.1', () => {
+        sock.write(
+          `GET /ws HTTP/1.1\r\nHost: evil.example:${proxyPort}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+      });
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('WS 拒绝测试超时')), 3000);
+      sock.on('data', (d) => {
+        buf += d.toString('utf8');
+        if (buf.includes('\r\n\r\n')) {
+          clearTimeout(timer);
+          sock.destroy();
+          resolve(buf);
+        }
+      });
+      sock.on('close', () => {
+        clearTimeout(timer);
+        resolve(buf);
+      });
+      sock.on('error', (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+    });
+    assert.ok(text.startsWith('HTTP/1.1 403'), `应返回 403，实际：${text.slice(0, 40)}`);
+    assert.equal(upgraded, 0, '非法 Host 的升级不得转发到上游');
   } finally {
     await proxy.stop();
     closeUp(up);

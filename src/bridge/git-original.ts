@@ -1,6 +1,7 @@
 // src/bridge/git-original.ts — 读取文件在 git HEAD 中的版本，作为 VS Code diff 的基线
 // 只读、无副作用：git 不可用/不在工作区返回 null（调用方回退成直接打开文件）。
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -26,7 +27,16 @@ export async function readGitOriginal(absolutePath: string): Promise<string | nu
     return null; // 不是 git 工作区 / 没装 git：调用方回退为直接打开文件
   }
   if (root === '') return null;
-  const rel = relative(root, absolutePath);
+  // git 在 Windows 上可能回 8.3 短路径（RUNNER~1），直接 relative 会把同一目录判成两处；
+  // 两边都做一次 realpath（失败保留原值），保证比较的是真实路径。
+  const real = (p: string): string => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  const rel = relative(real(root), real(absolutePath));
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) return null;
   // git 内部路径统一用 / 分隔
   const gitPath = rel.split(sep).join('/');
