@@ -132,8 +132,8 @@ Everything the extension adds on top of the DSH web UI:
 ## 🆕 What's new in 0.5.2
 
 - **Add selection to DSH** — select code in the editor and use **Add Selection to DSH**; the panel gets `@path: 10~20`. The line numbers are a hint; the `@` part stays a normal file reference, so clicking it opens the file.
-- **Edited-file cards open a real diff** — click the *Edited N files* card header (single file) or one of its file rows to open a VS Code diff against git `HEAD`; multi-file card headers keep opening DSH's own review.
-- **Tool-row file links open the editor** — file links in chat and trajectory tool rows now open VS Code instead of DSH's preview.
+- **Edited-file cards open a real diff** — click the *Edited N files* card header (single file) or one of its file rows to open a VS Code diff. It prefers DSH's own turn snapshot (faithful to the card's +N/-M even after the change was committed), falling back to git `HEAD`; multi-file card headers keep opening DSH's own review. The cards also stay in history after DSH restarts.
+- **Tool-row file links open the editor** — file links in chat and trajectory tool rows now open VS Code instead of DSH's preview; `write` / `edit` / `apply_patch` rows open the same diff, read-only tools open the file.
 - **`mailto:` no longer blanks the panel** — e-mail and other external-protocol links are handed to `vscode.env.openExternal`; unknown protocols are blocked instead of navigating the webview.
 - **Stricter loopback proxy** — the local proxy requires a same-authority `Host` (and a matching `Origin` when present), so random web pages can no longer drive DSH sessions.
 
@@ -284,7 +284,7 @@ Requirements: Node.js ≥ 22, VS Code ≥ 1.91.
 
 ```bash
 npm install
-npm run test          # 383 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
+npm run test          # 413 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
 npm run compile       # builds out/extension.js
 npm run watch         # watch build
 npm run typecheck     # type check

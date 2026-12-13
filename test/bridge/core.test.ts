@@ -22,6 +22,10 @@ import {
   FILE_ENTRY_SELECTOR,
   resolveFileEntryPath,
   resolveChangedFilePath,
+  isFileMutationTool,
+  resolveWorkspacePath,
+  sameWorkspacePath,
+  isTextChangesDiff,
   workspaceBootstrapRoot,
   workspaceListsReady,
   buildWorkspaceBootstrapAck,
@@ -50,6 +54,19 @@ test('FILE_ENTRY_SELECTOR 覆盖三类文件入口', () => {
   // 工具行（chat 处理过程 / trajectory）的文件链接：hashed 类名 + 归属到 data-tool 行
   assert.ok(FILE_ENTRY_SELECTOR.includes('[data-tool] button[class*="fileLink"]'));
   assert.ok(FILE_ENTRY_SELECTOR.includes('[data-tool] button[class*="fileTargetLink"]'));
+});
+
+test('isFileMutationTool：write/edit/apply_patch 打开 diff，其余工具打开文件', () => {
+  // 与 DSH file-mutation toolview 注册的三个工具保持一致
+  assert.equal(isFileMutationTool('write'), true);
+  assert.equal(isFileMutationTool('edit'), true);
+  assert.equal(isFileMutationTool('apply_patch'), true);
+  // 只读工具 / 其它行保持「打开文件」
+  assert.equal(isFileMutationTool('read'), false);
+  assert.equal(isFileMutationTool('search'), false);
+  assert.equal(isFileMutationTool(''), false);
+  assert.equal(isFileMutationTool(null), false);
+  assert.equal(isFileMutationTool(undefined), false);
 });
 
 test('resolveFileEntryPath：title 优先（title 才是路径，aria-label 是动作文案）', () => {
@@ -158,6 +175,39 @@ test('buildOpenDiffMessage 与 buildOpenFileMessage 同形（cwd/诊断字段可
   assert.deepEqual(buildOpenDiffMessage('src/a.ts', undefined, 'no-ctx'), {
     kind: 'openDiff', path: 'src/a.ts', missReason: 'no-ctx',
   });
+  // 可选 diff（DSH turn 快照比较）原样携带，交给扩展侧还原两侧文本
+  const diff = {
+    kind: 'text' as const, before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }],
+  };
+  assert.deepEqual(buildOpenDiffMessage('/ws/a.ts', '/ws', undefined, diff), {
+    kind: 'openDiff', path: '/ws/a.ts', cwd: '/ws', diff,
+  });
+});
+
+test('resolveWorkspacePath / sameWorkspacePath：路径归一与跨平台比较', () => {
+  assert.equal(resolveWorkspacePath('src/a.ts', '/ws'), '/ws/src/a.ts');
+  assert.equal(resolveWorkspacePath('src\\a.ts', 'C:\\ws'), 'C:/ws/src/a.ts');
+  assert.equal(resolveWorkspacePath('C:\\ws\\a.ts', '/ignored'), 'C:/ws/a.ts');
+  assert.equal(resolveWorkspacePath('/abs/a.ts', '/ws'), '/abs/a.ts');
+  assert.equal(resolveWorkspacePath('', '/ws'), '');
+  // Windows 盘符路径大小写不敏感；其它路径按原样比较
+  assert.equal(sameWorkspacePath('C:\\ws\\a.ts', 'c:/ws/a.ts'), true);
+  assert.equal(sameWorkspacePath('/ws/a.ts', '/ws/a.ts'), true);
+  assert.equal(sameWorkspacePath('/ws/a.ts', '/ws/b.ts'), false);
+  assert.equal(sameWorkspacePath('', '/ws/a.ts'), false);
+});
+
+test('isTextChangesDiff：校验 DSH 的文本比较形状', () => {
+  const ok = {
+    kind: 'text', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ['-a', '+b'] }],
+  };
+  assert.equal(isTextChangesDiff(ok), true);
+  assert.equal(isTextChangesDiff({ kind: 'binary' }), false);
+  assert.equal(isTextChangesDiff(null), false);
+  assert.equal(isTextChangesDiff({ ...ok, before: 'yes' }), false);
+  assert.equal(isTextChangesDiff({ ...ok, hunks: [{ ...ok.hunks[0], lines: ['?a'] }] }), false);
 });
 
 test('buildOpenFileMessage 携带可选 cwd', () => {

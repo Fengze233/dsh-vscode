@@ -56,11 +56,48 @@ export function buildOpenFileMessage(path, cwd, missReason) {
 }
 
 // 构造"用 VS Code diff 打开改动"消息（cwd 为会话工作目录，可选）。
-// 与 openFile 同形；扩展侧用「git HEAD 基线 vs 当前文件」打开 VS Code 原生 diff，
-// 不是 git 工作区时回退成直接打开文件。
-export function buildOpenDiffMessage(path, cwd, missReason) {
-  if (cwd !== undefined) return { kind: 'openDiff', path, cwd };
-  return missReason === undefined ? { kind: 'openDiff', path } : { kind: 'openDiff', path, missReason };
+// 与 openFile 同形；可选 diff 为 DSH 的 turn 快照比较（{before, after, hunks, coarse}），
+// 扩展侧有它时按快照生成两侧文本，没有时退回「git HEAD vs 磁盘」。
+export function buildOpenDiffMessage(path, cwd, missReason, diff) {
+  const msg = cwd !== undefined
+    ? { kind: 'openDiff', path, cwd }
+    : missReason === undefined ? { kind: 'openDiff', path } : { kind: 'openDiff', path, missReason };
+  if (diff !== undefined) msg.diff = diff;
+  return msg;
+}
+
+// —— turn 快照比较：路径归一与形状校验（纯函数，供桥接与单测共用） ——
+
+/** 把工作区里的路径统一成 `/` 分隔；相对路径按 cwd 拼成绝对路径（不动大小写） */
+export function resolveWorkspacePath(path, cwd) {
+  if (typeof path !== 'string' || path === '') return '';
+  const normalized = path.replace(/\\/g, '/');
+  if (/^([A-Za-z]:|\/|\/\/)/.test(normalized)) return normalized;
+  const base = typeof cwd === 'string' && cwd !== '' ? cwd.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+  if (base === '') return normalized;
+  return base + '/' + normalized.replace(/^\.\//, '');
+}
+
+/** 两个工作区路径是否同一个：统一分隔符；Windows 盘符路径大小写不敏感 */
+export function sameWorkspacePath(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a === '' || b === '') return false;
+  const na = a.replace(/\\/g, '/').replace(/\/+$/, '');
+  const nb = b.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (na === nb) return true;
+  return /^[A-Za-z]:/.test(na) && /^[A-Za-z]:/.test(nb) && na.toLowerCase() === nb.toLowerCase();
+}
+
+/** DSH `/api/changes.diff` 的文本比较形状校验（before/after 是「该侧是否存在」） */
+export function isTextChangesDiff(value) {
+  if (value === null || typeof value !== 'object') return false;
+  if (value.kind !== 'text') return false;
+  if (typeof value.before !== 'boolean' || typeof value.after !== 'boolean') return false;
+  if (!Array.isArray(value.hunks)) return false;
+  return value.hunks.every((hunk) => hunk !== null && typeof hunk === 'object'
+    && Number.isInteger(hunk.oldStart) && Number.isInteger(hunk.oldLines)
+    && Number.isInteger(hunk.newStart) && Number.isInteger(hunk.newLines)
+    && Array.isArray(hunk.lines)
+    && hunk.lines.every((line) => typeof line === 'string' && /^[ +-]/.test(line)));
 }
 
 /**
@@ -172,6 +209,21 @@ export const FILE_ENTRY_SELECTOR = [
 
 /** 需要排除的文件入口候选：宿主原生菜单触发器（如 present 卡片的「更多」按钮） */
 const FILE_ENTRY_EXCLUDE_SELECTOR = '[aria-haspopup]';
+
+/**
+ * 会修改文件的工具行（DSH 的 file-mutation toolview 注册的就是这三个）。
+ * 点这些工具行里的文件链接应打开 VS Code diff（基线 git HEAD），而不是只打开文件；
+ * read / search 等只读工具保持「打开文件」。
+ */
+export const FILE_MUTATION_TOOLS = ['write', 'edit', 'apply_patch'];
+
+/**
+ * 工具名是否属于「修改文件」类（纯字符串判断，便于单测）。
+ * @param name ToolRow 的 `data-tool` 属性（wire 工具名）
+ */
+export function isFileMutationTool(name) {
+  return typeof name === 'string' && FILE_MUTATION_TOOLS.indexOf(name) >= 0;
+}
 
 /**
  * 从按钮的标签文案里抽取被引号包裹的路径。

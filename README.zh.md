@@ -136,8 +136,8 @@ npm run package        # 产出 dsh-vscode.vsix
 ## 🆕 0.5.2 新特性
 
 - **将所选内容添加到 DSH**——编辑器里选中代码后右键「将所选内容添加到 DSH 中」，输入框得到 `@路径: 10~20`。行号只是提示，`@` 部分仍是普通文件引用，点击可打开文件。
-- **「本轮改动」卡片打开真正的 diff**——点单文件卡片头或卡内某一行文件，用 VS Code diff 对照 git `HEAD`；多文件卡头仍打开 DSH 自带的整轮 review。
-- **工具行文件链接在 VS Code 打开**——聊天/轨迹工具记录里的文件名不再走 DSH 预览，直接打开编辑器。
+- **「本轮改动」卡片打开真正的 diff**——点单文件卡片头或卡内某一行文件，用 VS Code diff 打开；优先用 DSH 的 turn 快照（忠实反映卡片里的 +N/-M，改动已提交也看得到），取不到再对照 git `HEAD`。多文件卡头仍打开 DSH 自带的整轮 review；DSH 重启后卡片仍在历史里保留。
+- **工具行文件链接在 VS Code 打开**——聊天/轨迹工具记录里的文件名不再走 DSH 预览，直接打开编辑器；`write` / `edit` / `apply_patch` 行打开同一套 diff，只读工具直接打开文件。
 - **`mailto:` 不再让面板空白**——邮件等外部协议交给 `vscode.env.openExternal`；未知协议一律拦截，不再让 webview 自己导航。
 - **更严格的本地代理**——入站请求的 `Host` 必须是代理自身回环地址（带 `Origin` 时还需同源），随机网页无法再驱动 DSH 会话。
 
@@ -288,7 +288,7 @@ dsh web: http://127.0.0.1:3080/?token=<one-time token>
 
 ```bash
 npm install
-npm run test          # 383 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
+npm run test          # 413 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
 npm run compile       # 构建 out/extension.js
 npm run watch         # 监听构建
 npm run typecheck     # 类型检查

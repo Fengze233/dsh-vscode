@@ -34,7 +34,11 @@ const REJECT_BODY = {
 const ACCEPT_BODY = { rpcId: 'orig-1', result: { ok: true, value: { accepted: true } } };
 
 /** 构造并加载桥接工厂，返回可调用的沙箱句柄 */
-function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Response> }) {
+function loadBridge(opts: {
+  fetch: (input: unknown, init: any) => Promise<Response>
+  /** 「本轮改动」清单缓存桩：扩展宿主按 key 返回缓存 payload（undefined = 无缓存） */
+  summaryCache?: (key: string) => unknown
+}) {
   const outDir = join(tmpdir(), 'dsh-bridge-it-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
   // 静默构建（buildBridgeClient 会 console.log 一行，避免污染 node --test 的 TAP 流——
   // 与其它测试并行时可能导致 runner 反序列化失败（Unable to deserialize cloned data））
@@ -75,6 +79,12 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
         emitWin('message', { kind: 'saveImageAck', requestId: msg.requestId, ok: true, path: '/ws/' + msg.name });
       } else if (msg?.kind === 'deleteImages') {
         emitWin('message', { kind: 'deleteImagesAck', requestId: msg.requestId, ok: true });
+      } else if (msg?.kind === 'cacheSummaryGet' && typeof msg.requestId === 'string') {
+        // 「本轮改动」清单缓存：扩展宿主桩按 key 回放（无缓存时省略 payload）
+        const cached = opts.summaryCache?.(msg.key);
+        emitWin('message', cached === undefined
+          ? { kind: 'cacheSummaryAck', requestId: msg.requestId }
+          : { kind: 'cacheSummaryAck', requestId: msg.requestId, payload: cached });
       }
     },
   };
@@ -92,6 +102,8 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     getSelection() { return null; },
     innerWidth: 1280,
     innerHeight: 800,
+    // 「本轮改动」清单缓存按 location 解析相对 URL（DSH 客户端用 document 相对地址 fetch）
+    location: { href: 'http://127.0.0.1:3080/?token=test' },
     // 测试默认把「模型看完即删」的 TTL 设为 30ms：批次自动快速删除，避免测试结束时残留定时器
     __dshBridgeImageTtlMs: 30,
   };
@@ -119,9 +131,11 @@ function loadBridge(opts: { fetch: (input: unknown, init: any) => Promise<Respon
     atob: (globalThis as any).atob?.bind(globalThis),
     Response: globalThis.Response,
     fetch: globalThis.fetch,
-    // 浏览器原生 URL 在 vm 新上下文里不是内建全局，需显式注入：
-    // 桥接的协议白名单（http/https/mailto 判定）依赖 new URL(...)
+    // 浏览器原生 URL 在 vm 新上下文里不是内建全局：协议白名单（http/https/mailto）
+    // 与「本轮改动」清单的 URL 解析都要用到 new URL(...)
     URL: globalThis.URL,
+    // turn 快照 diff 的查询串用 URLSearchParams 构造，vm 沙箱同样不是内建全局
+    URLSearchParams: globalThis.URLSearchParams,
     setTimeout,
     clearTimeout,
     // —— 撤销/重做测试用 DOM 桩 ——
@@ -687,6 +701,7 @@ test('issue：点击「本轮改动」（ChangedFiles）文件行 → 用 VS Cod
 
     // 文件行：阻止 DSH 打开 review，改为转发 openDiff（扩展侧用 git HEAD 基线开 VS Code diff）
     assert.equal(clickRow({ 'aria-describedby': 'path-p0' }), true, '文件行必须 preventDefault');
+    await new Promise((r) => setTimeout(r, 20)); // openChangedEntry 是先查 turn 快照的异步链路
     assert.equal(opened('openDiff').length, 1);
     assert.equal(opened('openDiff')[0].path, '/ws/src/a.ts');
     assert.equal(opened('openFile').length, 0, '不应再退回普通打开');
@@ -701,25 +716,211 @@ test('issue：点击「本轮改动」（ChangedFiles）文件行 → 用 VS Cod
   }
 });
 
-test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 → 用 VS Code 打开文件', async () => {
+test('issue：点击工具行（chat 过程 / trajectory）里的文件链接 → 只读工具用 VS Code 打开文件', async () => {
   const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
   try {
     b.apply();
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
     // ToolRow 的文件链接：<div data-tool="read"><button class="fileLink_xxx">src/a.ts</button></div>
     // 路径就是按钮文案（DSH 已按 cwd 相对化；扩展侧再按会话 cwd 拼绝对路径）
+    const clickFileLink = (tool: string) => {
+      let prevented = false;
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? tool : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          return button; // FILE_ENTRY_SELECTOR 里的 fileLink 按钮
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const messages = (kind: string) => b.parentMessages.filter((m: any) => m.kind === kind);
+
+    // read 等只读工具：打开文件（不弹 diff）
+    assert.equal(clickFileLink('read'), true, '工具行文件链接必须 preventDefault');
+    assert.equal(messages('openFile').length, 1);
+    assert.equal(messages('openFile')[0].path, 'src/a.ts');
+    assert.equal(messages('openDiff').length, 0);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('issue：点击修改类工具行（write/edit/apply_patch）的文件链接 → 打开 VS Code diff', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const clickFileLink = (tool: string) => {
+      let prevented = false;
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? tool : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          return button;
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+      return prevented;
+    };
+    const diffs = () => b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+
+    assert.equal(clickFileLink('write'), true, 'write 行文件链接必须 preventDefault');
+    await new Promise((r) => setTimeout(r, 20)); // openChangedEntry 是先查 turn 快照的异步链路
+    assert.equal(diffs().length, 1);
+    assert.equal(diffs()[0].path, 'src/a.ts');
+    assert.equal(b.parentMessages.filter((m: any) => m.kind === 'openFile').length, 0, '修改类工具不应只打开文件');
+
+    // edit / apply_patch 同理
+    clickFileLink('edit');
+    clickFileLink('apply_patch');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(diffs().length, 3);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('「本轮改动」清单：成功响应写入缓存；重启后 404 用缓存回放 200，无缓存保持 404', async () => {
+  const SUMMARY = {
+    turn: 1, total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const url = 'http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7';
+
+  // ① 成功响应 → 把 summary 交给父页面（扩展宿主）缓存
+  const ok = loadBridge({ fetch: async () => jsonResponse(SUMMARY) });
+  try {
+    ok.apply();
+    ok.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await ok.window.fetch(url);
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 20)); // 等 clone().json() 的异步缓存投递
+    const puts = ok.parentMessages.filter((m: any) => m.kind === 'cacheSummaryPut');
+    assert.equal(puts.length, 1, '成功 summary 应写入缓存');
+    assert.equal(puts[0].key, 's1:7');
+    assert.deepEqual(puts[0].payload, SUMMARY);
+  } finally {
+    rmSync(ok.outDir, { recursive: true, force: true });
+  }
+
+  // ② Host 重启后 404 + 有缓存 → 合成 200，让卡片重新渲染
+  const miss = loadBridge({
+    fetch: async () => jsonResponse({}, 404),
+    summaryCache: (key) => (key === 's1:7' ? SUMMARY : undefined),
+  });
+  try {
+    miss.apply();
+    miss.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await miss.window.fetch(url);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), SUMMARY);
+  } finally {
+    rmSync(miss.outDir, { recursive: true, force: true });
+  }
+
+  // ③ 404 且无缓存 → 保持 404（不改变 DSH 原有行为）
+  const bare = loadBridge({ fetch: async () => jsonResponse({}, 404) });
+  try {
+    bare.apply();
+    bare.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await bare.window.fetch(url);
+    assert.equal(res.status, 404);
+  } finally {
+    rmSync(bare.outDir, { recursive: true, force: true });
+  }
+});
+
+test('「本轮改动」turn 快照：点击修改类工具行 → 取 /api/changes.diff 并转发带 hunk 的 openDiff', async () => {
+  const SUMMARY = {
+    turn: 1, total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const DIFF = {
+    kind: 'text', path: 'src/a.ts', display: 'src/a.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+  };
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      if (url.includes('/api/changes.diff')) return jsonResponse(DIFF);
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // 卡片挂载时会拉 summary：记录坐标（sessionId + seq + 文件清单）
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 20));
+
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'write' : null) };
     const button: any = {
       textContent: 'src/a.ts',
       getAttribute: () => null,
-      closest: (sel: string) => (sel === 'a' ? null : button),
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        return button;
+      },
     };
     let prevented = false;
-    b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
+    b.emitDoc('click', { target: button, preventDefault: () => { prevented = true; }, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
 
-    assert.equal(prevented, true, '工具行文件链接必须 preventDefault');
-    const opened = b.parentMessages.filter((m: any) => m.kind === 'openFile');
-    assert.equal(opened.length, 1);
-    assert.equal(opened[0].path, 'src/a.ts');
+    assert.equal(prevented, true);
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1, '应转发带 turn 快照的 openDiff');
+    assert.equal(diffs[0].path, 'src/a.ts');
+    assert.deepEqual(diffs[0].diff, DIFF, 'diff 应原样带上 DSH 的 hunk');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('「本轮改动」turn 快照：diff 请求失败 → 退回不带 diff 的 openDiff（git 基线）', async () => {
+  const SUMMARY = {
+    turn: 1, total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 20));
+
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'write' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
+
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1);
+    assert.equal(diffs[0].diff, undefined, '取不到快照时不应带 diff（扩展退回 git 基线）');
+    assert.equal(diffs[0].path, 'src/a.ts');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }

@@ -5,6 +5,7 @@
 // 保证纯逻辑可被 node:test 直接验证。
 import { isAbsolute, resolve, join, basename } from 'node:path';
 import type { PanelMessage } from '../panel/html';
+import { computeDiffSides } from './diff-sides';
 
 /** 图片缓存文件名白名单正则：前缀（与 core.js 的 imageCacheFilename 一致）+ 时间戳/序号 + 白名单扩展名 */
 const IMAGE_CACHE_NAME_RE = /^dsh-imgcache-[A-Za-z0-9._:-]+-\d+\.(png|jpe?g|gif|webp)$/i;
@@ -183,7 +184,11 @@ export interface BridgeMessageDeps {
   /** 读取文件在 git HEAD 中的版本：null=不是 git 工作区；''=未跟踪（按新增文件处理）—— 同上 */
   readGitOriginal?: (path: string) => Thenable<string | null>;
   /** 用 VS Code 原生 diff 打开改动（after 由 workspaceRoot/path 指向的文件提供）—— 同上 */
-  openDiff?: (args: { path: string; before: string; name: string }) => Thenable<void>;
+  openDiff?: (args: { path: string; before: string; after?: string; name: string }) => Thenable<void>;
+  /** 「本轮改动」清单缓存读取（扩展宿主持久化）——v0.6.0 历史保留用；缺省则回放不了 */
+  loadCachedSummary?: (key: string) => Thenable<unknown | undefined>;
+  /** 「本轮改动」清单缓存写入（扩展宿主持久化）—— 同上 */
+  saveCachedSummary?: (key: string, payload: unknown) => Thenable<void>;
 }
 
 /**
@@ -263,6 +268,34 @@ export function resolveBridgePath(raw: string, sessionCwd: string | undefined, w
  * 处理桥接消息：外链打开走协议白名单，文件跳转走路径解析。
  */
 export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessageDeps): Promise<void> {
+  if (msg.type === 'bridgeCacheSummaryPut') {
+    // 「本轮改动」清单：成功响应的 summary 存进扩展宿主持久化，重启 DSH 后回放用。
+    // 缓存失败（globalState 写失败/配额）不影响页面自身，直接忽略。
+    if (deps.saveCachedSummary !== undefined && msg.key !== '') {
+      try {
+        await deps.saveCachedSummary(msg.key, msg.payload);
+      } catch {
+        /* 缓存失败不影响页面 */
+      }
+    }
+    return;
+  }
+  if (msg.type === 'bridgeCacheSummaryGet') {
+    // 页面在 summary 请求 404 时来取缓存；无论有没有都回执（bridge 侧有 3s 超时兜底）。
+    let payload: unknown;
+    if (deps.loadCachedSummary !== undefined && msg.key !== '') {
+      try {
+        payload = await deps.loadCachedSummary(msg.key);
+      } catch {
+        payload = undefined;
+      }
+    }
+    await deps.reply?.({
+      type: 'bridgeCacheSummaryAck', requestId: msg.requestId,
+      ...(payload === undefined ? {} : { payload }),
+    });
+    return;
+  }
   if (msg.type === 'bridgeOpenExternal') {
     // 协议白名单：http/https（系统浏览器）与 mailto（系统邮件客户端）；
     // 与桥接侧白名单双重校验，纵深防御（javascript:/file: 等仍被拒绝）
@@ -277,9 +310,37 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
     return;
   }
   if (msg.type === 'bridgeOpenDiff') {
-    // 「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 = git HEAD）。
-    // 不是 git 工作区 / 读不到文本时回退成直接打开文件，绝不让点击变哑。
+    // 「本轮改动」/ 修改类工具行：优先用 DSH 的 turn 快照打开 VS Code diff（忠实反映
+    // 卡片里的 +N -M，即使改动已经提交）；没有快照 / 还原不了时退回「git HEAD vs 磁盘」；
+    // 最后再退回直接打开文件，绝不让点击变哑。
     const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    if (r.kind === 'abs' && msg.diff !== undefined && deps.readFileText !== undefined && deps.openDiff !== undefined) {
+      let current: string | null;
+      try {
+        current = await deps.readFileText(r.path);
+      } catch {
+        current = null;
+      }
+      const sides = computeDiffSides(msg.diff, current);
+      if (sides !== null) {
+        if (sides.before === sides.after) {
+          try {
+            await deps.openTextDocument(r.path);
+          } catch (err) {
+            deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);
+            return;
+          }
+          deps.showWarning(`本轮改动与当前内容一致、没有可显示的差异，已改为打开文件：${r.path}`);
+          return;
+        }
+        try {
+          await deps.openDiff({ path: r.path, before: sides.before, after: sides.after, name: basename(r.path) });
+        } catch (err) {
+          deps.showWarning(`无法生成差异视图：${r.path}（${errSummary(err)}）`);
+        }
+        return;
+      }
+    }
     if (r.kind === 'abs' && deps.readFileText !== undefined && deps.readGitOriginal !== undefined && deps.openDiff !== undefined) {
       let original: string | null;
       let current: string | null;
@@ -291,6 +352,18 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
         current = null;
       }
       if (original !== null && current !== null) {
+        if (original === current) {
+          // 相对 git HEAD 完全一致（例如本轮的改动已经提交）：空 diff 没有任何信息，
+          // 改为打开文件并说明原因——否则用户会以为「点了 diff 但没效果」。
+          try {
+            await deps.openTextDocument(r.path);
+          } catch (err) {
+            deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);
+            return;
+          }
+          deps.showWarning(`该文件相对 git HEAD 没有改动（可能已提交），已改为打开文件：${r.path}`);
+          return;
+        }
         try {
           await deps.openDiff({ path: r.path, before: original, name: basename(r.path) });
         } catch (err) {
