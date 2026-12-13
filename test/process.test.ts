@@ -461,8 +461,9 @@ test('startDsh 传 env：与父进程环境合并（父进程变量保留），�
   const env = calls[0].env as Record<string, string> | undefined;
   assert.ok(env, '传了 env 时应给 spawn 提供 env');
   assert.equal(env.NODE_OPTIONS, '--use-env-proxy');
-  // 父进程原有变量必须保留（生产里 process.env.PATH 尤其关键）
-  assert.equal(env.PATH, process.env.PATH);
+  // 父进程原有变量必须保留（生产里 PATH 尤其关键）；Windows 的键名是 Path，按实际键查找
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+  assert.equal(env[pathKey], process.env[pathKey]);
 });
 
 test('startDsh 未传 env 或传空对象：不给 spawn 提供 env 键（保持完全继承的既有行为）', () => {

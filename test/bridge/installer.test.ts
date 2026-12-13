@@ -28,6 +28,11 @@ const WEB_PROFILE = join(DSH_HOME, 'profiles', 'web');
 const CUSTOM_PROFILE = join(DSH_HOME, 'profiles', 'custom-profile');
 const EXT_SRC = join(HOME, 'ext', 'bridge-client');
 // npm 全局位置是 Windows 的 AppData 布局，无法由 POSIX 基址拼出，按平台取字面量。
+// 目录包含判断：mock fs 用字符串当键，生产路径在 Windows 上是反斜杠，两种都要认。
+const SEP = process.platform === 'win32' ? '\\' : '/';
+const under = (entry: string, dir: string): boolean => entry.startsWith(dir + '/') || entry.startsWith(dir + SEP);
+const relOf = (entry: string, dir: string): string => entry.slice(dir.length + 1);
+
 const NPM_GLOBAL = process.platform === 'win32'
   ? 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules'
   : '/c/Users/u/AppData/Roaming/npm/node_modules';
@@ -54,10 +59,11 @@ function makeMemFs(init: Record<string, string> = {}, copyPkgVersion?: string, c
         files.set(join(dest, 'lib', 'client.js'), copyClientContent);
       }
     },
-    rmDir: (p) => { dirs.delete(p); for (const k of [...files.keys()]) { if (k.startsWith(`${p}/`)) files.delete(k); } },
+    // 目录前缀判断要兼容两种分隔符：Windows 上生产代码用 join 拼出反斜杠路径
+    rmDir: (p) => { dirs.delete(p); for (const k of [...files.keys()]) { if (under(k, p)) files.delete(k); } },
     readdir: (p) => [...new Set([...files.keys(), ...dirs]
-      .filter((entry) => entry.startsWith(`${p}/`))
-      .map((entry) => entry.slice(p.length + 1).split('/')[0]))],
+      .filter((entry) => under(entry, p))
+      .map((entry) => relOf(entry, p).split(/[\\/]/)[0]))],
   };
 }
 
@@ -120,37 +126,37 @@ test('已装包版本与随附版本不一致：强制重装刷新为新版本',
 
 test('同版本但 client.js 内容不同：强制重装刷新（版本统一后的防残留）', () => {
   const profile = WEB_PROFILE;
-  const patchPath = profile + '/cordis.patch.yml';
+  const patchPath = join(profile, 'cordis.patch.yml');
   const source = EXT_SRC;
   // 随附源：版本 0.3.1 + 新 client.js；复制产物同样带 0.3.1 + 新 client.js
   const fs = makeMemFs({
     [patchPath]: '[]\n',
-    [source + '/package.json']: '{"name":"dsh-vscode-bridge","version":"0.3.1"}',
-    [source + '/lib/client.js']: 'NEW-CLIENT',
+    [join(source, 'package.json')]: '{"name":"dsh-vscode-bridge","version":"0.3.1"}',
+    [join(source, 'lib', 'client.js')]: 'NEW-CLIENT',
   }, '0.3.1', 'NEW-CLIENT');
   fs.mkdir(profile);
   const opts = { dshHome: DSH_HOME, bridgeSourceDir: source, fs };
   assert.equal(installBridge(opts).status, 'ok'); // 首次安装
   // 模拟残留旧桥接：版本号相同（0.3.1），但 client.js 是旧代码
   for (const t of bridgeTargetDirs(profile)) {
-    fs.writeFile(t + '/lib/client.js', 'OLD-CLIENT');
+    fs.writeFile(join(t, 'lib', 'client.js'), 'OLD-CLIENT');
   }
   // 幂等分支：版本一致但内容不同 → 判定不可用 → 强制重装，恢复为新 client.js
   const r = installBridge(opts);
   assert.equal(r.status, 'ok');
   for (const t of bridgeTargetDirs(profile)) {
-    assert.equal(fs.readFile(t + '/lib/client.js'), 'NEW-CLIENT', '同版本旧代码应被重装刷新');
+    assert.equal(fs.readFile(join(t, 'lib', 'client.js')), 'NEW-CLIENT', '同版本旧代码应被重装刷新');
   }
 });
 
 test('同版本且 client.js 内容一致：跳过重装（幂等）', () => {
   const profile = WEB_PROFILE;
-  const patchPath = profile + '/cordis.patch.yml';
+  const patchPath = join(profile, 'cordis.patch.yml');
   const source = EXT_SRC;
   const fs = makeMemFs({
     [patchPath]: '[]\n',
-    [source + '/package.json']: '{"name":"dsh-vscode-bridge","version":"0.3.1"}',
-    [source + '/lib/client.js']: 'SAME',
+    [join(source, 'package.json')]: '{"name":"dsh-vscode-bridge","version":"0.3.1"}',
+    [join(source, 'lib', 'client.js')]: 'SAME',
   }, '0.3.1', 'SAME');
   fs.mkdir(profile);
   const opts = { dshHome: DSH_HOME, bridgeSourceDir: source, fs };
@@ -158,7 +164,7 @@ test('同版本且 client.js 内容一致：跳过重装（幂等）', () => {
   const r2 = installBridge(opts); // 幂等：内容一致 → 跳过重装
   assert.equal(r2.status, 'ok');
   for (const t of bridgeTargetDirs(profile)) {
-    assert.equal(fs.readFile(t + '/lib/client.js'), 'SAME', '内容一致不应重装');
+    assert.equal(fs.readFile(join(t, 'lib', 'client.js')), 'SAME', '内容一致不应重装');
   }
 });
 
