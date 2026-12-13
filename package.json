@@ -393,7 +393,7 @@
     "compile": "node scripts/build.mjs",
     "watch": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/build.mjs --test && node --test \"out/test/**/*.test.js\"",
+    "test": "node scripts/build.mjs --test && node scripts/test.mjs",
     "package": "npm run compile && vsce package -o dsh-vscode.vsix",
     "verify:build": "node scripts/verify-testbuild.mjs"
   },
