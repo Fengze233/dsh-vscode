@@ -1,3 +1,13 @@
+## [Unreleased]
+
+### 新增
+
+- **每轮改动的全文快照（跨重启保留历史 diff）**：此前点击历史卡片能看 diff 需要两个条件——DSH Host 还活着（hunk 来自内存/tmpdir）且磁盘仍是该轮结束时的内容；还原/删除文件或 DSH 重启后只能退回 git 基线，甚至打不开。现在桥接在 summary 首次成功拿到时（回合刚结束）立刻抓齐本轮每个文本文件的 hunk，扩展用「当前磁盘内容 + 反向套用 hunk」还原改前/改后全文，按内容哈希持久化到扩展 `globalStorage` 的 `changes-snapshots/`（`index.json` + `blobs/<sha1>`，去重；30 天 / 200 轮 / 单文件 2MB / 总 64MB 上限）；点击时按点击所在的会话轮次（`data-chat-turn`）定位 `sessionId/seq/index/turn` 坐标，优先读这份全文快照开 diff——之后即使文件被还原、提交、再次修改，或 DSH 重启，每轮历史 diff 都照常显示（与 VS Code Chat 的 checkpoint 快照同理）。
+
+### 测试
+
+测试用例共 431 个；本地 Windows 验证 429 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
+
 ## [0.5.2] - 2026-12-13
 
 ### 新增

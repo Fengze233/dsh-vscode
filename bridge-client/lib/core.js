@@ -58,11 +58,21 @@ export function buildOpenFileMessage(path, cwd, missReason) {
 // 构造"用 VS Code diff 打开改动"消息（cwd 为会话工作目录，可选）。
 // 与 openFile 同形；可选 diff 为 DSH 的 turn 快照比较（{before, after, hunks, coarse}），
 // 扩展侧有它时按快照生成两侧文本，没有时退回「git HEAD vs 磁盘」。
-export function buildOpenDiffMessage(path, cwd, missReason, diff) {
+export function buildOpenDiffMessage(path, cwd, missReason, diff, snapshot) {
   const msg = cwd !== undefined
     ? { kind: 'openDiff', path, cwd }
     : missReason === undefined ? { kind: 'openDiff', path } : { kind: 'openDiff', path, missReason };
-  if (diff !== undefined) msg.diff = diff;
+  if (diff !== undefined && diff !== null) msg.diff = diff;
+  // 精确的轮次坐标（sessionId/seq/index/turn）：扩展侧据它查找持久化的全文快照，
+  // 即使 DSH 已重启、磁盘已还原也能打开「当时」的 diff。
+  if (snapshot !== undefined && snapshot !== null && typeof snapshot === "object") {
+    const ref = {};
+    if (typeof snapshot.sessionId === "string" && snapshot.sessionId !== "") ref.sessionId = snapshot.sessionId;
+    if (Number.isInteger(snapshot.seq)) ref.seq = snapshot.seq;
+    if (Number.isInteger(snapshot.index)) ref.index = snapshot.index;
+    if (Number.isInteger(snapshot.turn)) ref.turn = snapshot.turn;
+    if (typeof ref.sessionId === "string" && ref.seq !== undefined && ref.index !== undefined) msg.snapshot = ref;
+  }
   return msg;
 }
 

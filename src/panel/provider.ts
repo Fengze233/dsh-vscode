@@ -5,6 +5,7 @@ import * as nodeFs from 'node:fs/promises';
 import { ServiceManager } from '../service/manager';
 import { handleBridgeMessage } from '../bridge/host';
 import { readGitOriginal } from '../bridge/git-original';
+import type { SnapshotFile, SnapshotTurnInput } from '../bridge/changes-snapshots';
 import { classifyRemote, toLocalhostUrl, type RemoteKind } from '../remote';
 import { t } from '../i18n';
 import {
@@ -61,6 +62,14 @@ export interface PanelProviderUiOpts {
   changesSummaryCache?: {
     get(key: string): unknown | undefined;
     put(key: string, payload: unknown): Thenable<void>;
+  };
+  /**
+   * 每轮改动全文快照（持久化，内容寻址）：回合结束时保存改前/改后全文，
+   * 点击历史卡片时直接读快照开 diff——不依赖当前磁盘、git 或 DSH 进程（类比 VS Code Chat checkpoint）。
+   */
+  changesSnapshots?: {
+    saveTurn(turn: SnapshotTurnInput): Thenable<void>;
+    findByCoordinates(sessionId: string, seq: number, index: number): Thenable<SnapshotFile | null>;
   };
 }
 
@@ -335,6 +344,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeDeleteImages':
       case 'bridgeCacheSummaryPut':
       case 'bridgeCacheSummaryGet':
+      case 'bridgeSnapshotTurn':
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
         void handleBridgeMessage(msg, this.bridgeDeps());
         break;
@@ -420,6 +430,16 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         loadCachedSummary: async (key: string) => this.ui.changesSummaryCache!.get(key),
         saveCachedSummary: async (key: string, payload: unknown) => {
           await this.ui.changesSummaryCache!.put(key, payload);
+        },
+      }),
+      // 每轮改动全文快照：回合结束时保存；点击时先按坐标取「当时」的两侧全文
+      ...(this.ui.changesSnapshots === undefined ? {} : {
+        saveTurnSnapshot: async (turn) => {
+          await this.ui.changesSnapshots!.saveTurn(turn);
+        },
+        findTurnSnapshot: async (ref) => {
+          const snap = await this.ui.changesSnapshots!.findByCoordinates(ref.sessionId, ref.seq, ref.index);
+          return snap === null || snap === undefined ? null : { before: snap.before, after: snap.after, path: snap.absolutePath };
         },
       }),
       // 回执：由顶层握手脚本转发回 iframe（saveImageAck / deleteImagesAck）。

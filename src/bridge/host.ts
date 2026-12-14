@@ -189,6 +189,27 @@ export interface BridgeMessageDeps {
   loadCachedSummary?: (key: string) => Thenable<unknown | undefined>;
   /** 「本轮改动」清单缓存写入（扩展宿主持久化）—— 同上 */
   saveCachedSummary?: (key: string, payload: unknown) => Thenable<void>;
+  /** 保存一轮改动的全文快照（扩展宿主磁盘，内容寻址） */
+  saveTurnSnapshot?: (turn: {
+    sessionId: string;
+    seq: number;
+    turn?: number;
+    cwd?: string;
+    files: Array<{
+      index: number;
+      path: string;
+      display?: string;
+      absolutePath: string;
+      before: string;
+      after: string;
+    }>;
+  }) => Thenable<void>;
+  /** 按轮次坐标取一份全文快照（缺失/损坏返回 null） */
+  findTurnSnapshot?: (ref: { sessionId: string; seq: number; index: number }) => Thenable<{
+    before: string;
+    after: string;
+    path: string;
+  } | null>;
 }
 
 /**
@@ -265,9 +286,75 @@ export function resolveBridgePath(raw: string, sessionCwd: string | undefined, w
 }
 
 /**
+ * 预采集一轮改动：用「当前磁盘内容 + hunk」还原改前/改后全文，交给扩展宿主持久化。
+ * 采集时机是 summary 首次成功拿到（通常就是回合刚结束），此时磁盘内容 == 该轮结束状态。
+ * 任何文件读不到/对不上/没有净改动都跳过（不存错数据，也不清掉旧快照）。
+ */
+async function handleSnapshotTurn(
+  msg: Extract<PanelMessage, { type: 'bridgeSnapshotTurn' }>,
+  deps: BridgeMessageDeps,
+): Promise<void> {
+  if (deps.saveTurnSnapshot === undefined) return;
+  if (typeof msg.sessionId !== 'string' || msg.sessionId === '') return;
+  if (!Number.isSafeInteger(msg.seq) || msg.seq < 0) return;
+  if (!Array.isArray(msg.files) || msg.files.length === 0) return;
+  const files: Array<{
+    index: number;
+    path: string;
+    display?: string;
+    absolutePath: string;
+    before: string;
+    after: string;
+  }> = [];
+  for (const file of msg.files) {
+    if (file === null || typeof file !== 'object') continue;
+    if (!Number.isSafeInteger(file.index) || file.index < 0) continue;
+    if (typeof file.path !== 'string' || file.path === '') continue;
+    if (file.diff === null || typeof file.diff !== 'object') continue;
+    const r = resolveBridgePath(file.path, msg.cwd, deps.workspaceRoot);
+    if (r.kind !== 'abs') continue;
+    let current: string | null = null;
+    if (deps.readFileText !== undefined) {
+      try {
+        current = await deps.readFileText(r.path);
+      } catch {
+        current = null;
+      }
+    }
+    const sides = computeDiffSides(file.diff, current);
+    if (sides === null) continue;
+    if (sides.before === sides.after) continue; // 没有净改动：不收藏
+    files.push({
+      index: file.index,
+      path: file.path,
+      ...(typeof file.display === 'string' && file.display !== '' ? { display: file.display } : {}),
+      absolutePath: r.path,
+      before: sides.before,
+      after: sides.after,
+    });
+  }
+  if (files.length === 0) return;
+  try {
+    await deps.saveTurnSnapshot({
+      sessionId: msg.sessionId,
+      seq: msg.seq,
+      ...(Number.isSafeInteger(msg.turn) ? { turn: msg.turn } : {}),
+      ...(typeof msg.cwd === 'string' && msg.cwd !== '' ? { cwd: msg.cwd } : {}),
+      files,
+    });
+  } catch {
+    /* 快照失败不影响面板本身 */
+  }
+}
+
+/**
  * 处理桥接消息：外链打开走协议白名单，文件跳转走路径解析。
  */
 export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessageDeps): Promise<void> {
+  if (msg.type === 'bridgeSnapshotTurn') {
+    await handleSnapshotTurn(msg, deps);
+    return;
+  }
   if (msg.type === 'bridgeCacheSummaryPut') {
     // 「本轮改动」清单：成功响应的 summary 存进扩展宿主持久化，重启 DSH 后回放用。
     // 缓存失败（globalState 写失败/配额）不影响页面自身，直接忽略。
@@ -310,10 +397,41 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
     return;
   }
   if (msg.type === 'bridgeOpenDiff') {
-    // 「本轮改动」/ 修改类工具行：优先用 DSH 的 turn 快照打开 VS Code diff（忠实反映
-    // 卡片里的 +N -M，即使改动已经提交）；没有快照 / 还原不了时退回「git HEAD vs 磁盘」；
+    // 「本轮改动」/ 修改类工具行：优先用持久化的全文快照打开 VS Code diff（与 VS Code Chat
+    // 的 checkpoint 一致：用「当时」的两侧全文，不看当前磁盘，也不受 DSH 重启影响）；
+    // 快照缺失时退回「当前磁盘 + DSH turn 快照 hunk」还原；再退回「git HEAD vs 磁盘」；
     // 最后再退回直接打开文件，绝不让点击变哑。
     const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    if (msg.snapshot !== undefined && deps.findTurnSnapshot !== undefined && deps.openDiff !== undefined) {
+      const ref = msg.snapshot;
+      let snap: { before: string; after: string; path: string } | null = null;
+      try {
+        if (typeof ref.sessionId === 'string' && Number.isSafeInteger(ref.seq) && Number.isSafeInteger(ref.index)) {
+          snap = await deps.findTurnSnapshot({ sessionId: ref.sessionId, seq: ref.seq, index: ref.index });
+        }
+      } catch {
+        snap = null;
+      }
+      if (snap !== null) {
+        const path = typeof snap.path === 'string' && snap.path !== '' ? snap.path : (r.kind === 'abs' ? r.path : msg.path);
+        if (snap.before === snap.after) {
+          try {
+            await deps.openTextDocument(path);
+          } catch (err) {
+            deps.showWarning(`无法打开文件：${path}（${errSummary(err)}）`);
+            return;
+          }
+          deps.showWarning(`本轮改动与当前内容一致、没有可显示的差异，已改为打开文件：${path}`);
+          return;
+        }
+        try {
+          await deps.openDiff({ path, before: snap.before, after: snap.after, name: basename(path) });
+        } catch (err) {
+          deps.showWarning(`无法生成差异视图：${path}（${errSummary(err)}）`);
+        }
+        return;
+      }
+    }
     if (r.kind === 'abs' && msg.diff !== undefined && deps.readFileText !== undefined && deps.openDiff !== undefined) {
       let current: string | null;
       try {

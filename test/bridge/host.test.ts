@@ -610,3 +610,115 @@ test('handleBridgeMessage 处理 bridgeDeleteImages：回执 deleteImagesAck', a
   assert.equal((acks[0] as { ok: boolean }).ok, true);
 });
 
+test('handleBridgeMessage bridgeSnapshotTurn：用当前磁盘 + hunk 还原两侧全文并交给快照存储', async () => {
+  const saved: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeSnapshotTurn',
+    sessionId: 's1', seq: 7, turn: 2, cwd: WS,
+    files: [{
+      index: 0, path: 'a.ts', display: 'a.ts',
+      diff: {
+        kind: 'text', before: true, after: true, coarse: false,
+        hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+      },
+    }],
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => 'a\nc\n',
+    saveTurnSnapshot: async (turn) => { saved.push(turn); },
+  });
+  assert.deepEqual(saved, [{
+    sessionId: 's1', seq: 7, turn: 2, cwd: WS,
+    files: [{
+      index: 0, path: 'a.ts', display: 'a.ts', absolutePath: join(WS, 'a.ts'),
+      before: 'a\nb\n', after: 'a\nc\n',
+    }],
+  }]);
+});
+
+test('handleBridgeMessage bridgeSnapshotTurn：hunk 与磁盘对不上 / 没有净改动 / 读不到当前文件的文件跳过', async () => {
+  const saved: unknown[] = [];
+  const diffReplace = {
+    kind: 'text' as const, before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+  };
+  await handleBridgeMessage({
+    type: 'bridgeSnapshotTurn',
+    sessionId: 's1', seq: 7, cwd: WS,
+    files: [
+      // 磁盘对不上 → 跳过
+      { index: 0, path: 'mismatch.ts', diff: diffReplace },
+      // hunk 无变化（before === after）→ 不收藏
+      {
+        index: 1, path: 'same.ts',
+        diff: {
+          kind: 'text', before: true, after: true, coarse: false,
+          hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: [' a'] }],
+        },
+      },
+      // 修改类 hunk 但当前文件已不存在 → 无法还原改前
+      { index: 2, path: 'missing.ts', diff: diffReplace },
+    ],
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async (p) => {
+      if (p.endsWith('mismatch.ts')) return 'a\nzzz\n';
+      if (p.endsWith('same.ts')) return 'a\n';
+      return null;
+    },
+    saveTurnSnapshot: async (turn) => { saved.push(turn); },
+  });
+  assert.equal(saved.length, 0);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：命中持久化快照时直接用「当时」全文，不读当前磁盘也不走 git', async () => {
+  const opened: unknown[] = [];
+  let readCalls = 0;
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: 'a.ts', cwd: WS,
+    snapshot: { sessionId: 's1', seq: 7, index: 0, turn: 2 },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => { readCalls += 1; return 'current-changed\n'; },
+    readGitOriginal: async () => { throw new Error('should not read git'); },
+    openDiff: async (args) => { opened.push(args); },
+    findTurnSnapshot: async (ref) => {
+      assert.deepEqual(ref, { sessionId: 's1', seq: 7, index: 0 });
+      return { before: 'a\nb\n', after: 'a\nc\n', path: join(WS, 'a.ts') };
+    },
+  });
+  assert.equal(readCalls, 0);
+  assert.deepEqual(opened, [{
+    path: join(WS, 'a.ts'), before: 'a\nb\n', after: 'a\nc\n', name: 'a.ts',
+  }]);
+});
+
+test('handleBridgeMessage bridgeOpenDiff：快照未命中时退回 msg.diff（当前磁盘 + hunk）', async () => {
+  const opened: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeOpenDiff', path: 'a.ts', cwd: WS,
+    snapshot: { sessionId: 's1', seq: 7, index: 0 },
+    diff: {
+      kind: 'text', before: true, after: true, coarse: false,
+      hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+    },
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => 'a\nc\n',
+    readGitOriginal: async () => { throw new Error('git should not be used'); },
+    openDiff: async (args) => { opened.push(args); },
+    findTurnSnapshot: async () => null,
+  });
+  assert.deepEqual(opened, [{
+    path: join(WS, 'a.ts'), before: 'a\nb\n', after: 'a\nc\n', name: 'a.ts',
+  }]);
+});
+

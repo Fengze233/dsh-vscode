@@ -22,6 +22,22 @@ export interface BridgeTextDiff {
   hunks: BridgeDiffHunk[];
 }
 
+/** 预采集一轮改动时提交的一个文件（diff = Host 的 turn 快照比较） */
+export interface BridgeSnapshotFile {
+  index: number;
+  path: string;
+  display?: string;
+  diff: BridgeTextDiff;
+}
+
+/** 一轮改动的精确坐标（扩展侧据此取持久化的全文快照） */
+export interface BridgeSnapshotRef {
+  sessionId: string;
+  seq: number;
+  index: number;
+  turn?: number;
+}
+
 /** 面板内按钮发回扩展的消息类型（含桥接跳转与握手回执三类） */
 export type PanelMessage =
   | { type: 'retry' }
@@ -33,8 +49,24 @@ export type PanelMessage =
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
   | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
-  /** 「本轮改动」/ 修改类工具行：用 VS Code diff 打开（优先用 DSH 的 turn 快照，退回 git HEAD） */
-  | { type: 'bridgeOpenDiff'; path: string; cwd?: string; missReason?: string; diff?: BridgeTextDiff }
+  /** 「本轮改动」/ 修改类工具行：用 VS Code diff 打开（优先持久化全文快照 → DSH turn 快照 → git HEAD） */
+  | {
+      type: 'bridgeOpenDiff';
+      path: string;
+      cwd?: string;
+      missReason?: string;
+      diff?: BridgeTextDiff;
+      snapshot?: BridgeSnapshotRef;
+    }
+  /** 一轮改动预采集：bridge 把本轮每个文本文件的 hunk 交给扩展，扩展读磁盘还原改前全文并持久化 */
+  | {
+      type: 'bridgeSnapshotTurn';
+      sessionId: string;
+      seq: number;
+      turn?: number;
+      cwd?: string;
+      files: BridgeSnapshotFile[];
+    }
   | { type: 'bridgeCopyText'; text: string; requestId: string }
   | { type: 'bridgeReadText'; requestId: string }
   | { type: 'bridgeReadTextAck'; requestId: string; ok: boolean; text?: string }
@@ -299,13 +331,26 @@ if (iframeEl) {
       });
       return;
     }
-    // 打开改动：转发给扩展 → VS Code diff（优先 DSH turn 快照，退回 git HEAD）
+    // 打开改动：转发给扩展 → VS Code diff（优先持久化全文快照 → DSH turn 快照 → git HEAD）
     if (d && d.kind === 'openDiff' && typeof d.path === 'string') {
       vscode.postMessage({
         type: 'bridgeOpenDiff', path: d.path,
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
         ...(d.diff !== null && typeof d.diff === 'object' ? { diff: d.diff } : {}),
+        ...(d.snapshot !== null && typeof d.snapshot === 'object' ? { snapshot: d.snapshot } : {}),
+      });
+      return;
+    }
+    // 一轮改动全文快照预采集：转发给扩展（扩展校验形状、读磁盘还原改前全文并持久化）
+    if (d && d.kind === 'snapshotTurn' && typeof d.sessionId === 'string' && typeof d.seq === 'number' && Array.isArray(d.files)) {
+      vscode.postMessage({
+        type: 'bridgeSnapshotTurn',
+        sessionId: d.sessionId,
+        seq: d.seq,
+        ...(typeof d.turn === 'number' ? { turn: d.turn } : {}),
+        ...(typeof d.cwd === 'string' ? { cwd: d.cwd } : {}),
+        files: d.files,
       });
       return;
     }

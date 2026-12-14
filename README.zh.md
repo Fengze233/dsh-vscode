@@ -135,6 +135,7 @@ npm run package        # 产出 dsh-vscode.vsix
 
 ## 🆕 0.5.2 新特性
 
+- **每轮改动的全文快照（跨重启保留历史 diff）**——回合结束时把本轮改动文件的改前/改后全文按内容哈希存进扩展存储；点击历史卡片时直接用当时的快照开 diff，还原、删除、提交或重启 DSH 都不再丢失历史 diff。
 - **将所选内容添加到 DSH**——编辑器里选中代码后右键「将所选内容添加到 DSH 中」，输入框得到 `@路径: 10~20`。行号只是提示，`@` 部分仍是普通文件引用，点击可打开文件。
 - **「本轮改动」卡片打开真正的 diff**——点单文件卡片头或卡内某一行文件，用 VS Code diff 打开；优先用 DSH 的 turn 快照（忠实反映卡片里的 +N/-M，改动已提交也看得到），取不到再对照 git `HEAD`。多文件卡头仍打开 DSH 自带的整轮 review；DSH 重启后卡片仍在历史里保留。
 - **工具行文件链接在 VS Code 打开**——聊天/轨迹工具记录里的文件名不再走 DSH 预览，直接打开编辑器；`write` / `edit` / `apply_patch` 行打开同一套 diff，只读工具直接打开文件。
@@ -288,7 +289,7 @@ dsh web: http://127.0.0.1:3080/?token=<one-time token>
 
 ```bash
 npm install
-npm run test          # 413 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
+npm run test          # 431 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
 npm run compile       # 构建 out/extension.js
 npm run watch         # 监听构建
 npm run typecheck     # 类型检查
