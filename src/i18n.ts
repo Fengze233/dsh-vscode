@@ -77,6 +77,44 @@ const messages = {
     'bridge.neverAgain': "Don't Show Again",
     'bridge.uninstalled': 'DSH bridge uninstalled. Restart the DSH service for the change to take effect.',
     'bridge.uninstallFailed': 'Failed to uninstall DSH bridge: {message}',
+    // Output channel logs
+    'log.envHeader': '=== DSH Extension Environment ===',
+    'log.extVersion': 'Extension version: {value}',
+    'log.vscodeVersion': 'VS Code version: {value}',
+    'log.platform': 'Platform: {value}',
+    'log.hostNode': 'Host Node: {value}',
+    'log.dshExecutable': 'dsh executable: {value}',
+    'log.dshVersion': 'dsh version: {value}',
+    'log.dshStartSource': 'dsh launch source: {value}',
+    'log.dshActualEntry': 'dsh entry command: {value}',
+    'log.configLine': 'Config: {value}',
+    'log.workspace': 'Workspace: {value}',
+    'log.unknown': 'unknown',
+    'log.notLocated': 'not located',
+    'log.notStarted': 'not started',
+    'log.none': '(none)',
+    'log.emptyAuto': '(empty, auto-detect)',
+    'log.empty': '(empty)',
+    'log.authUpstream401': '[auth] Upstream returned 401: session expired, re-evaluating…',
+    'log.proxyReady': '[proxy] Local proxy ready at http://127.0.0.1:{port}',
+    'log.proxyFailed': '[proxy] Failed to start local proxy: {error}',
+    'log.authNoAuthLegacy': '[auth] DSH has no browser auth (<=0.1.1); no session required',
+    'log.authExchanged': '[auth] Session exchanged ({authority}, expires {expires})',
+    'log.authNoAuth': '[auth] DSH browser auth disabled; no session required',
+    'log.authExchangeFailed': '[auth] Failed to exchange launch URL: {reason}',
+    'log.authWaitingLaunchUrl': '[auth] Service ready, waiting 2.5s for launch URL…',
+    'log.authExternalNeeded': '[auth] DSH service is running externally without a session: showing sign-in prompt',
+    'log.authProbeError': '[auth] Session probe error (retrying in 3s): {error}',
+    'log.authBareNoAuth': '[auth] Bare URL probed as no-auth DSH (<=0.1.1); no session required',
+    'log.authManualOk': '[auth] Manual sign-in succeeded ({authority}, expires {expires})',
+    'log.authCapturedLaunchUrl': '[auth] Captured DSH launch URL with token; signing in automatically',
+    'log.workspaceBindDone': '[workspace] Tab workspace binding completed{detail}',
+    'log.workspaceBindIncomplete': '[workspace] Tab workspace binding incomplete{detail}',
+    'log.workspaceBindRequest': '[workspace] {surface} requested workspace binding: autoOpen={autoOpen} root={root}',
+    'log.noWorkspaceFolder': '(no workspace folder open)',
+    'log.surfaceLeftSidebar': 'Left Sidebar',
+    'log.surfaceRightSidebar': 'Right Sidebar',
+    'log.surfaceEditorTab': 'Editor Tab',
   },
   zh: {
     'panel.loading': '正在启动 DSH 服务…',
@@ -144,6 +182,44 @@ const messages = {
     'bridge.neverAgain': '不再提示',
     'bridge.uninstalled': 'DSH 桥接已卸载，重启 DSH 服务后生效。',
     'bridge.uninstallFailed': '卸载 DSH 桥接失败：{message}',
+    // 输出面板日志
+    'log.envHeader': '=== DSH 扩展环境信息 ===',
+    'log.extVersion': '扩展版本: {value}',
+    'log.vscodeVersion': 'VS Code 版本: {value}',
+    'log.platform': '平台: {value}',
+    'log.hostNode': '宿主 Node: {value}',
+    'log.dshExecutable': 'dsh 可执行文件: {value}',
+    'log.dshVersion': 'dsh 版本: {value}',
+    'log.dshStartSource': 'dsh 启动来源: {value}',
+    'log.dshActualEntry': 'dsh 实际入口: {value}',
+    'log.configLine': '配置: {value}',
+    'log.workspace': '工作区: {value}',
+    'log.unknown': '未知',
+    'log.notLocated': '未定位',
+    'log.notStarted': '未启动',
+    'log.none': '(无)',
+    'log.emptyAuto': '(空，自动探测)',
+    'log.empty': '(空)',
+    'log.authUpstream401': '[auth] 上游返回 401：会话失效，重新判定…',
+    'log.proxyReady': '[proxy] 本地代办就绪 http://127.0.0.1:{port}',
+    'log.proxyFailed': '[proxy] 本地代办启动失败: {error}',
+    'log.authNoAuthLegacy': '[auth] dsh 无浏览器鉴权（≤0.1.1），无需会话',
+    'log.authExchanged': '[auth] 会话兑换成功（{authority}，有效期至 {expires}）',
+    'log.authNoAuth': '[auth] dsh 无浏览器鉴权，无需会话',
+    'log.authExchangeFailed': '[auth] 启动网址兑换失败：{reason}',
+    'log.authWaitingLaunchUrl': '[auth] 服务已就绪但启动网址尚未到达，等待 2.5s 后重判…',
+    'log.authExternalNeeded': '[auth] DSH 服务在运行但扩展没有会话（由外部启动）：面板将显示登录引导',
+    'log.authProbeError': '[auth] 会话判定异常（3 秒后自动重试）: {error}',
+    'log.authBareNoAuth': '[auth] 裸地址探测为无鉴权 DSH（≤0.1.1），无需会话',
+    'log.authManualOk': '[auth] 手动登录成功（{authority}，有效期至 {expires}）',
+    'log.authCapturedLaunchUrl': '[auth] 已捕获 DSH 启动网址（含登录 token），将自动完成登录',
+    'log.workspaceBindDone': '[workspace] 新标签页工作区绑定完成{detail}',
+    'log.workspaceBindIncomplete': '[workspace] 新标签页工作区绑定未完成{detail}',
+    'log.workspaceBindRequest': '[workspace] {surface}请求绑定工作区: autoOpen={autoOpen} root={root}',
+    'log.noWorkspaceFolder': '(未打开工作区文件夹)',
+    'log.surfaceLeftSidebar': '左侧边栏',
+    'log.surfaceRightSidebar': '右侧边栏',
+    'log.surfaceEditorTab': '编辑区标签页',
   },
 } as const;
 
@@ -153,7 +229,15 @@ export type MsgKey = keyof typeof messages.en;
 let current: 'zh' | 'en' = 'en';
 
 /** 按语言规则初始化（扩展激活时调用一次） */
-export function initI18n(language: string): void {
+export function initI18n(language: string, override: 'auto' | 'en' | 'zh-cn' = 'auto'): void {
+  if (override === 'en') {
+    current = 'en';
+    return;
+  }
+  if (override === 'zh-cn') {
+    current = 'zh';
+    return;
+  }
   current = language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }
 

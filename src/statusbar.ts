@@ -26,8 +26,10 @@ const SHORT_NAME = 'DSH';
 
 export class StatusBarController {
   private item: vscode.StatusBarItem;
+  private manager: ServiceManager;
 
   constructor(manager: ServiceManager) {
+    this.manager = manager;
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
     // 点击状态栏 = 在编辑区新开一个 DSH 标签页（与编辑器标题栏图标同一入口，可多开）。
     // v0.5.0 指向 dsh.openPanel（聚焦侧边栏），真机反馈"点开后不在编辑区"。
@@ -64,6 +66,11 @@ export class StatusBarController {
     this.item.color = p.color === undefined ? undefined : new vscode.ThemeColor(p.color);
     // 具体状态与错误都放 tooltip：状态栏本身保持安静（对齐 Claude Code 的观感）
     this.item.tooltip = s.error ? t(s.error, s.errorVars) : t(p.textKey);
+  }
+
+  /** 重新渲染状态栏（例如 dsh.language 变更后立即刷新 tooltip 文案） */
+  refresh(): void {
+    this.update(this.manager.getSnapshot());
   }
 
   dispose(): void {

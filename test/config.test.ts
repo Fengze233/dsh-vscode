@@ -26,7 +26,7 @@ test('合法配置原样通过', () => {
     // issue #18：子进程环境变量注入（默认关闭/为空，保持既有行为）
     env: {}, useEnvProxy: false,
     // issue #8：面板缩放（默认 1 = 不缩放）
-    panelZoomLevel: 1,
+    panelZoomLevel: 1, language: 'auto',
     // v0.4.3：启动来源首选（auto = npm 优先，没有再桌面端）与桌面端命令路径（空 = 自动探测）
     launchPreference: 'auto', desktopCommandPath: '',
   });
@@ -301,4 +301,13 @@ test('panelZoomLevel 非数字类型 → 回退默认并记录错误', () => {
   const r = normalizeConfig({ panelZoomLevel: '1.25' as unknown as number });
   assert.equal(r.config.panelZoomLevel, 1);
   assert.ok(r.errors.length > 0);
+});
+
+test('language：默认 auto，接受 en/zh-cn，非法值回退 auto 并记错误', () => {
+  assert.equal(normalizeConfig({}).config.language, 'auto');
+  assert.equal(normalizeConfig({ language: 'en' }).config.language, 'en');
+  assert.equal(normalizeConfig({ language: 'zh-cn' }).config.language, 'zh-cn');
+  const bad = normalizeConfig({ language: 'fr' });
+  assert.equal(bad.config.language, 'auto');
+  assert.ok(bad.errors.some((e) => e.includes('dsh.language')));
 });
