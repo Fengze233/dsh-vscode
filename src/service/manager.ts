@@ -440,6 +440,9 @@ export class ServiceManager {
       // 'foreign' 表示子进程没能绑定端口（被占）——继续等待会让用户困惑，
       // 但可能只是服务尚未就绪的瞬间，保守起见继续轮询直到超时。
       if (Date.now() >= deadline) {
+        // 失败前清掉自己拉起的子进程：否则它继续监听端口，下次启动会被当成「外部已在运行」
+        // 复用（owned=false）→ 读不到 launch URL → 面板要求粘贴启动网址（DSH 0.3.0 实测）。
+        await this.stopTimedOutChild();
         this.set({
           state: 'failed',
           error: 'err.startTimeout',
@@ -448,6 +451,21 @@ export class ServiceManager {
         return this.getSnapshot();
       }
       await new Promise((r) => setTimeout(r, this.opts.pollMs));
+    }
+  }
+
+  /**
+   * 启动超时后停止自己拉起的子进程：先解除引用，再 kill，避免 exit 回调走「意外退出」分支。
+   * 不清理的话，残留实例会占着端口，下次启动被当作外部服务复用（拿不到 launch URL）。
+   */
+  private async stopTimedOutChild(): Promise<void> {
+    const child = this.child;
+    if (child === null) return;
+    this.child = null;
+    try {
+      await this.deps.processRunner.stopChild(child);
+    } catch (err) {
+      this.deps.log(`[process] 启动超时后停止子进程失败: ${String(err)}`);
     }
   }
 
