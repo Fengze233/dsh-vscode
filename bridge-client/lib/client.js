@@ -671,6 +671,23 @@ window.__ModuleLoader__.load({
         }
         return;
       }
+      // 全文快照保存完成回执：记住已存快照的下标，之后点击走快路径（不再向 Host 取 diff）
+      if (d.kind === "snapshotTurnAck" && typeof d.sessionId === "string" && Number.isInteger(d.seq) && Array.isArray(d.indices)) {
+        noteSnapshotIndices(d.sessionId, d.seq, d.indices);
+        return;
+      }
+      // 全文快照下标查询回执
+      if (d.kind === "snapshotStateAck" && typeof d.requestId === "string") {
+        const timer = snapshotQueryTimers.get(d.requestId);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          snapshotQueryTimers.delete(d.requestId);
+        }
+        if (typeof d.sessionId === "string" && Number.isInteger(d.seq) && Array.isArray(d.indices)) {
+          noteSnapshotIndices(d.sessionId, d.seq, d.indices);
+        }
+        return;
+      }
     }
 
 
@@ -870,6 +887,47 @@ window.__ModuleLoader__.load({
     const MAX_SNAPSHOT_LINES = 100000;
     // 本页面里已经为哪些轮次发起过快照采集（避免重复抓 diff）
     const snapshotCaptureStarted = new Set();
+    // 扩展侧已确认存在全文快照的文件坐标（sessionId:seq:index）：点击时走快路径，
+    // 不再向 DSH Host 请求 /api/changes.diff（Host 按需计算 diff，往返通常要几百毫秒）。
+    const snapshotKnown = new Set();
+    const snapshotQueryTimers = new Map();
+    let snapshotQueryCounter = 0;
+
+    function snapshotKey(sessionId, seq, index) {
+      return sessionId + ":" + seq + ":" + index;
+    }
+
+    /** 记录扩展确认存在的快照下标（来自 snapshotTurnAck / snapshotStateAck） */
+    function noteSnapshotIndices(sessionId, seq, indices) {
+      if (typeof sessionId !== "string" || sessionId === "" || !Number.isInteger(seq) || !Array.isArray(indices)) return;
+      for (const index of indices) {
+        if (Number.isInteger(index) && index >= 0) snapshotKnown.add(snapshotKey(sessionId, seq, index));
+      }
+    }
+
+    function isSnapshotKnown(ref) {
+      return ref !== null && ref !== undefined && snapshotKnown.has(snapshotKey(ref.sessionId, ref.seq, ref.index));
+    }
+
+    /** 问扩展：这一轮哪些文件下标已经有持久化全文快照（异步、失败无害：点击时退回慢路径） */
+    function querySnapshotState(sessionId, seq, fileCount) {
+      if (typeof sessionId !== "string" || sessionId === "" || !Number.isInteger(seq)) return;
+      const requestId = "snapq-" + (++snapshotQueryCounter) + "-" + Date.now();
+      const timer = setTimeout(() => snapshotQueryTimers.delete(requestId), 3000);
+      snapshotQueryTimers.set(requestId, timer);
+      try {
+        parent.postMessage({
+          kind: "snapshotStateQuery",
+          requestId,
+          sessionId,
+          seq,
+          ...(Number.isInteger(fileCount) && fileCount > 0 ? { fileCount } : {}),
+        }, "*");
+      } catch {
+        clearTimeout(timer);
+        snapshotQueryTimers.delete(requestId);
+      }
+    }
 
     /** 只认 GET api/changes.summary?sessionId=…&seq=…，返回缓存键与坐标 */
     function changesSummaryCoords(input) {
@@ -1021,18 +1079,22 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 点击改动卡片 / 修改类工具行：定位轮次坐标并取 Host 的 diff。
-     * 扩展侧优先用持久化的全文快照（不依赖当前磁盘）；快照缺失时才用「当前磁盘 + hunk」
-     * 还原，再退回 git 基线——所以这里即使 diff 取不到也仍带着坐标转发（快照可能还在）。
+     * 点击改动卡片 / 修改类工具行：定位轮次坐标。
+     * 若扩展已确认这轮该文件有持久化全文快照 → 直接带坐标转发（快路径，不请求 Host）；
+     * 否则才取 Host 的 diff 作为回退（之后仍会尝试全文快照，再退回 git 基线）。
      */
     async function openChangedEntry(filePath, turn) {
       const ref = await locateTurnEntry(filePath, turn);
-      if (ref !== null) {
-        const diff = await fetchChangesDiff(ref.sessionId, ref.seq, ref.index);
-        postOpenDiffWith(filePath, diff, ref);
-      } else {
+      if (ref === null) {
         postOpenDiff(filePath);
+        return;
       }
+      if (isSnapshotKnown(ref)) {
+        postOpenDiffWith(filePath, undefined, ref);
+        return;
+      }
+      const diff = await fetchChangesDiff(ref.sessionId, ref.seq, ref.index);
+      postOpenDiffWith(filePath, diff, ref);
     }
 
     /** 向扩展宿主取缓存；超时/无缓存解析为 null（不阻塞页面原有的 404 路径） */
@@ -1086,6 +1148,7 @@ window.__ModuleLoader__.load({
             if (cached !== null) {
               if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
               rememberChangesSummary(summary.sessionId, summary.seq, cached);
+              querySnapshotState(summary.sessionId, summary.seq, Array.isArray(cached.files) ? cached.files.length : 0);
               return cachedSummaryResponse(cached);
             }
           }
@@ -1101,6 +1164,8 @@ window.__ModuleLoader__.load({
                 if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
                 cacheSummaryPut(summary.key, value);
                 rememberChangesSummary(summary.sessionId, summary.seq, value);
+                // 问扩展这一轮是否已有快照（重开页面/重启后点击也能走快路径）
+                querySnapshotState(summary.sessionId, summary.seq, Array.isArray(value.files) ? value.files.length : 0);
                 // 回合刚结束、Host 快照还在：立刻抓齐本轮全文快照交给扩展持久化（之后还原/提交/重启都还能看）
                 void captureTurnSnapshot(summary.sessionId, summary.seq, value);
               }
@@ -1111,6 +1176,7 @@ window.__ModuleLoader__.load({
             if (cached !== null) {
               if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
               rememberChangesSummary(summary.sessionId, summary.seq, cached);
+              querySnapshotState(summary.sessionId, summary.seq, Array.isArray(cached.files) ? cached.files.length : 0);
               return cachedSummaryResponse(cached);
             }
           }

@@ -722,3 +722,64 @@ test('handleBridgeMessage bridgeOpenDiff：快照未命中时退回 msg.diff（�
   }]);
 });
 
+test('handleBridgeMessage bridgeSnapshotTurn：保存后回执快照下标（点击快路径用）', async () => {
+  const replies: unknown[] = [];
+  await handleBridgeMessage({
+    type: 'bridgeSnapshotTurn',
+    sessionId: 's1', seq: 7, cwd: WS,
+    files: [{
+      index: 0, path: 'a.ts', display: 'a.ts',
+      diff: {
+        kind: 'text', before: true, after: true, coarse: false,
+        hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+      },
+    }],
+  }, {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+    readFileText: async () => 'a\nc\n',
+    saveTurnSnapshot: async () => {},
+    snapshotIndices: async () => [0, 3],
+    reply: async (m) => { replies.push(m); },
+  });
+  assert.deepEqual(replies, [{ type: 'bridgeSnapshotTurnAck', sessionId: 's1', seq: 7, indices: [0, 3] }]);
+});
+
+test('handleBridgeMessage bridgeSnapshotStateQuery：按元数据回执已存快照下标（无/出错回空）', async () => {
+  const base = {
+    openExternal: async () => true,
+    openTextDocument: async () => {},
+    showWarning: () => {},
+  };
+  const replies: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeSnapshotStateQuery', requestId: 'q1', sessionId: 's1', seq: 7 }, {
+    ...base,
+    snapshotIndices: async () => [2, 0],
+    reply: async (m) => { replies.push(m); },
+  });
+  assert.deepEqual(replies, [
+    { type: 'bridgeSnapshotStateAck', requestId: 'q1', sessionId: 's1', seq: 7, indices: [2, 0] },
+  ]);
+
+  const failed: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeSnapshotStateQuery', requestId: 'q2', sessionId: 's1', seq: 7 }, {
+    ...base,
+    snapshotIndices: async () => { throw new Error('boom'); },
+    reply: async (m) => { failed.push(m); },
+  });
+  assert.deepEqual(failed, [
+    { type: 'bridgeSnapshotStateAck', requestId: 'q2', sessionId: 's1', seq: 7, indices: [] },
+  ]);
+
+  // 没注入 snapshotIndices（旧扩展）时也回空回执，桥接不会一直等
+  const noDep: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeSnapshotStateQuery', requestId: 'q3', sessionId: 's1', seq: 7 }, {
+    ...base,
+    reply: async (m) => { noDep.push(m); },
+  });
+  assert.deepEqual(noDep, [
+    { type: 'bridgeSnapshotStateAck', requestId: 'q3', sessionId: 's1', seq: 7, indices: [] },
+  ]);
+});
+

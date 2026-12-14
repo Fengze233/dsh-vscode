@@ -210,6 +210,8 @@ export interface BridgeMessageDeps {
     after: string;
     path: string;
   } | null>;
+  /** 该轮已存快照的文件下标（只读元数据）——快路径：点击时不再向 Host 取 diff */
+  snapshotIndices?: (ref: { sessionId: string; seq: number }) => Thenable<number[]>;
 }
 
 /**
@@ -342,6 +344,13 @@ async function handleSnapshotTurn(
       ...(typeof msg.cwd === 'string' && msg.cwd !== '' ? { cwd: msg.cwd } : {}),
       files,
     });
+    // 回执：告诉桥接这一轮哪些文件下标已经有持久化快照，点击时可直接走快路径
+    if (deps.snapshotIndices !== undefined) {
+      const indices = await deps.snapshotIndices({ sessionId: msg.sessionId, seq: msg.seq });
+      if (Array.isArray(indices) && indices.length > 0) {
+        await deps.reply?.({ type: 'bridgeSnapshotTurnAck', sessionId: msg.sessionId, seq: msg.seq, indices });
+      }
+    }
   } catch {
     /* 快照失败不影响面板本身 */
   }
@@ -353,6 +362,25 @@ async function handleSnapshotTurn(
 export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessageDeps): Promise<void> {
   if (msg.type === 'bridgeSnapshotTurn') {
     await handleSnapshotTurn(msg, deps);
+    return;
+  }
+  if (msg.type === 'bridgeSnapshotStateQuery') {
+    // 桥接问「这一轮哪些文件已有持久化快照」：只读元数据，回执下标即可（点击快路径用）
+    let indices: number[] = [];
+    if (deps.snapshotIndices !== undefined && typeof msg.sessionId === 'string' && msg.sessionId !== '' && Number.isSafeInteger(msg.seq)) {
+      try {
+        indices = await deps.snapshotIndices({ sessionId: msg.sessionId, seq: msg.seq });
+      } catch {
+        indices = [];
+      }
+    }
+    await deps.reply?.({
+      type: 'bridgeSnapshotStateAck',
+      requestId: msg.requestId,
+      sessionId: msg.sessionId,
+      seq: msg.seq,
+      indices: Array.isArray(indices) ? indices : [],
+    });
     return;
   }
   if (msg.type === 'bridgeCacheSummaryPut') {

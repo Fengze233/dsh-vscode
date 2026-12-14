@@ -631,6 +631,7 @@ export function activate(context: vscode.ExtensionContext): void {
       changesSnapshots: {
         saveTurn: (turn) => changesSnapshots.saveTurn(turn),
         findByCoordinates: (sessionId, seq, index) => changesSnapshots.findByCoordinates(sessionId, seq, index),
+        indicesOf: (sessionId, seq) => changesSnapshots.indices(sessionId, seq),
       },
     }),
     frameBaseOverride: () =>

@@ -160,6 +160,20 @@ export class ChangesSnapshotStore {
   }
 
   /**
+   * 该轮已存快照的文件下标（只读元数据、不读 blob，很快）。
+   * 桥接据此判断点击时能否走快路径（直接用持久化快照，不再向 Host 请求 diff）。
+   */
+  async indices(sessionId: string, seq: number): Promise<number[]> {
+    await this.writeChain;
+    if (typeof sessionId !== 'string' || sessionId === '' || !Number.isSafeInteger(seq)) return [];
+    const db = await this.loadIndex();
+    const record = db.turns[this.key(sessionId, seq)];
+    if (record === undefined) return [];
+    if (this.now() - record.capturedAt > MAX_AGE_MS) return [];
+    return record.files.map((file) => file.index).sort((a, b) => a - b);
+  }
+
+  /**
    * 保存一轮快照。同一 (sessionId, seq) 重复保存时按文件 index 合并：
    * 新采集到的文件覆盖旧记录，没采集成功的旧文件保留（首次采集优先，避免后续
    * 磁盘已变化时把好数据冲掉）。

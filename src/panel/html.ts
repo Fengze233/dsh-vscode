@@ -67,6 +67,12 @@ export type PanelMessage =
       cwd?: string;
       files: BridgeSnapshotFile[];
     }
+  /** 桥接查询：这一轮哪些文件下标已有持久化全文快照（点击快路径判断用） */
+  | { type: 'bridgeSnapshotStateQuery'; requestId: string; sessionId: string; seq: number }
+  /** 一轮快照保存完成回执（扩展 → 页面）：indices 为该轮已存快照的文件下标 */
+  | { type: 'bridgeSnapshotTurnAck'; sessionId: string; seq: number; indices: number[] }
+  /** 快照下标查询回执（扩展 → 页面） */
+  | { type: 'bridgeSnapshotStateAck'; requestId: string; sessionId: string; seq: number; indices: number[] }
   | { type: 'bridgeCopyText'; text: string; requestId: string }
   | { type: 'bridgeReadText'; requestId: string }
   | { type: 'bridgeReadTextAck'; requestId: string; ok: boolean; text?: string }
@@ -283,6 +289,21 @@ if (iframeEl) {
       }, '*');
       return;
     }
+    // 全文快照已保存 / 下标查询回执：转发给 iframe，桥接据此判断点击能否走快路径
+    if (d && d.type === 'bridgeSnapshotTurnAck' && typeof d.sessionId === 'string'
+      && typeof d.seq === 'number' && Array.isArray(d.indices)) {
+      iframeEl.contentWindow.postMessage({
+        kind: 'snapshotTurnAck', sessionId: d.sessionId, seq: d.seq, indices: d.indices,
+      }, '*');
+      return;
+    }
+    if (d && d.type === 'bridgeSnapshotStateAck' && typeof d.requestId === 'string'
+      && typeof d.sessionId === 'string' && typeof d.seq === 'number' && Array.isArray(d.indices)) {
+      iframeEl.contentWindow.postMessage({
+        kind: 'snapshotStateAck', requestId: d.requestId, sessionId: d.sessionId, seq: d.seq, indices: d.indices,
+      }, '*');
+      return;
+    }
     // 插入文件引用：转发给 iframe，由桥接把已格式化的 @引用 写进 DSH 输入框。
     // 同时转发旧字段 paths：页面里可能还跑着升级前的旧桥接（DSH 服务未重启），它只认 paths。
     if (d && d.type === 'bridgeInsertMentions' && Array.isArray(d.mentions)) {
@@ -351,6 +372,17 @@ if (iframeEl) {
         ...(typeof d.turn === 'number' ? { turn: d.turn } : {}),
         ...(typeof d.cwd === 'string' ? { cwd: d.cwd } : {}),
         files: d.files,
+      });
+      return;
+    }
+    // 快照下标查询：点击快路径判断用（扩展只读元数据回执，不读文件内容）
+    if (d && d.kind === 'snapshotStateQuery' && typeof d.requestId === 'string'
+      && typeof d.sessionId === 'string' && typeof d.seq === 'number') {
+      vscode.postMessage({
+        type: 'bridgeSnapshotStateQuery',
+        requestId: d.requestId,
+        sessionId: d.sessionId,
+        seq: d.seq,
       });
       return;
     }
