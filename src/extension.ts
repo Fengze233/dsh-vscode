@@ -12,6 +12,7 @@ import { ServiceManager, type ManagerOptions } from './service/manager';
 import { DshPanelProvider } from './panel/provider';
 import { DiffViewer } from './panel/diff-view';
 import { ChangesSummaryCache } from './bridge/changes-cache';
+import { snapshotStoreFor } from './bridge/changes-snapshots';
 import { StatusBarController } from './statusbar';
 import { resolveWorkspaceRoot } from './workspaceRoot';
 import { formatMentions, formatSelectionReference, type MentionTarget } from './chatMentions';
@@ -608,6 +609,12 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(diffViewer);
   // 「本轮改动」清单缓存：DSH 重启后 Host 不再提供 summary，用 globalState 回放（历史保留）
   const changesSummaryCache = new ChangesSummaryCache(context.globalState);
+  // 每轮改动全文快照：内容寻址存在扩展 globalStorage（类比 VS Code Chat 的 checkpoint 存储）。
+  // 测试/极简宿主可能没有 globalStorageUri：没有就跳过接线（生产环境恒存在）。
+  const snapshotRoot = typeof context.globalStorageUri?.fsPath === 'string' && context.globalStorageUri.fsPath !== ''
+    ? context.globalStorageUri.fsPath
+    : undefined;
+  const changesSnapshots = snapshotRoot === undefined ? undefined : snapshotStoreFor(snapshotRoot);
 
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean): PanelProviderUiOpts => ({
@@ -619,6 +626,13 @@ export function activate(context: vscode.ExtensionContext): void {
       get: (key) => changesSummaryCache.get(key),
       put: (key, payload) => changesSummaryCache.put(key, payload),
     },
+    // 每轮改动全文快照：卡片点击时优先用这里持久化的「当时」两侧全文
+    ...(changesSnapshots === undefined ? {} : {
+      changesSnapshots: {
+        saveTurn: (turn) => changesSnapshots.saveTurn(turn),
+        findByCoordinates: (sessionId, seq, index) => changesSnapshots.findByCoordinates(sessionId, seq, index),
+      },
+    }),
     frameBaseOverride: () =>
       authProxyStarted && authSessionState === 'ok' && manager?.getSnapshot().state === 'ready' ? (authProxy?.baseUrl ?? null) : null,
     onAuthUrlSubmit: (url) => void handleAuthUrlSubmit(url),

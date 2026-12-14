@@ -131,6 +131,7 @@ Everything the extension adds on top of the DSH web UI:
 
 ## 🆕 What's new in 0.5.2
 
+- **Turn snapshots are saved for history** — each turn's changed files are snapshotted (full before/after text, content-addressed) when the turn ends; clicking a historical changed file opens the diff from those snapshots, so reverting, deleting, committing, or restarting DSH no longer loses the historical diff.
 - **Add selection to DSH** — select code in the editor and use **Add Selection to DSH**; the panel gets `@path: 10~20`. The line numbers are a hint; the `@` part stays a normal file reference, so clicking it opens the file.
 - **Edited-file cards open a real diff** — click the *Edited N files* card header (single file) or one of its file rows to open a VS Code diff. It prefers DSH's own turn snapshot (faithful to the card's +N/-M even after the change was committed), falling back to git `HEAD`; multi-file card headers keep opening DSH's own review. The cards also stay in history after DSH restarts.
 - **Tool-row file links open the editor** — file links in chat and trajectory tool rows now open VS Code instead of DSH's preview; `write` / `edit` / `apply_patch` rows open the same diff, read-only tools open the file.
@@ -284,7 +285,7 @@ Requirements: Node.js ≥ 22, VS Code ≥ 1.91.
 
 ```bash
 npm install
-npm run test          # 413 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
+npm run test          # 431 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
 npm run compile       # builds out/extension.js
 npm run watch         # watch build
 npm run typecheck     # type check
