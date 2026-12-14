@@ -70,6 +70,8 @@ export interface PanelProviderUiOpts {
   changesSnapshots?: {
     saveTurn(turn: SnapshotTurnInput): Thenable<void>;
     findByCoordinates(sessionId: string, seq: number, index: number): Thenable<SnapshotFile | null>;
+    /** 该轮已存快照的文件下标（只读元数据） */
+    indicesOf(sessionId: string, seq: number): Thenable<number[]>;
   };
 }
 
@@ -345,6 +347,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeCacheSummaryPut':
       case 'bridgeCacheSummaryGet':
       case 'bridgeSnapshotTurn':
+      case 'bridgeSnapshotStateQuery':
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
         void handleBridgeMessage(msg, this.bridgeDeps());
         break;
@@ -441,6 +444,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
           const snap = await this.ui.changesSnapshots!.findByCoordinates(ref.sessionId, ref.seq, ref.index);
           return snap === null || snap === undefined ? null : { before: snap.before, after: snap.after, path: snap.absolutePath };
         },
+        snapshotIndices: async (ref) => await this.ui.changesSnapshots!.indicesOf(ref.sessionId, ref.seq),
       }),
       // 回执：由顶层握手脚本转发回 iframe（saveImageAck / deleteImagesAck）。
       // 宿主可能已被销毁（关闭编辑区标签页与桥接回执的竞态），投递失败不应冒到用户面前。

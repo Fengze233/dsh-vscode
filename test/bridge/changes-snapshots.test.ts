@@ -218,3 +218,22 @@ test('snapshotStoreFor 在指定目录下使用 changes-snapshots 子目录', as
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test('indices：按轮次返回已存快照的文件下标（排序），过期/未知返回空', async () => {
+  const root = await makeRoot();
+  const t0 = 1_000_000_000;
+  try {
+    const store = new ChangesSnapshotStore(root, () => t0);
+    await store.saveTurn({
+      sessionId: 's1', seq: 1,
+      files: [file(2, 'c.ts', 'x', 'y'), file(0, 'a.ts', 'x', 'y')],
+    });
+    assert.deepEqual(await store.indices('s1', 1), [0, 2]);
+    assert.deepEqual(await store.indices('s1', 2), []);
+    assert.deepEqual(await store.indices('', 1), []);
+    const later = new ChangesSnapshotStore(root, () => t0 + 31 * DAY);
+    assert.deepEqual(await later.indices('s1', 1), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
