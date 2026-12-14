@@ -4,6 +4,13 @@
 /** 探测结果 */
 export type ProbeResult = 'dsh' | 'foreign' | 'down';
 
+/** 带能力标记的探测结果（DSH ≥0.2.3-alpha.2 / 0.3.0 的设备配对门控） */
+export interface ProbeDetail {
+  result: ProbeResult;
+  /** 401/403 响应体明确出现 `<dsh-device-pairing>` 时为 true，0.2.2 及更早版本为 false */
+  pairingSupported: boolean;
+}
+
 /** DSH 首页的稳定识别特征（首页 HTML 内联了 window.__DSH_BOOT__ 启动数据，已实测确认） */
 const DSH_MARKER = '__DSH_BOOT__';
 /**
@@ -13,21 +20,23 @@ const DSH_MARKER = '__DSH_BOOT__';
  * 用「dsh web」两个词判定，避免把普通站点的 401/403 误认成 DSH。
  */
 const DSH_AUTH_MARKER = 'dsh web';
+/** DSH ≥0.2.3-alpha.2 / 0.3.0 匿名鉴权页的设备配对标记（`<dsh-device-pairing>`） */
+const DSH_PAIRING_MARKER = 'dsh-device-pairing';
 
 /**
- * 探测 host:port 上运行的服务：
- * - 200 且首页含 DSH 标记 → 'dsh'
- * - 401/403 且 body 含 DSH 鉴权特征 → 'dsh'（DSH ≥0.1.2 带鉴权：服务在运行、只是需要登录，
- *   绝不能误判为“端口被其他程序占用”——误判会触发换端口级联与启动超时连环误报）
- * - 有 HTTP 响应但不是 DSH → 'foreign'（端口被其他程序占用）
- * - 连接失败/超时/拒绝 → 'down'（视为未运行）
+ * 探测 host:port 上运行的服务及其设备配对能力：
+ * - 200 且首页含 DSH 标记 → `{ result: 'dsh', pairingSupported: false }`
+ * - 401/403 且 body 含 `dsh-device-pairing` → `{ result: 'dsh', pairingSupported: true }`
+ * - 401/403 且 body 含 `dsh web`（0.1.2–0.2.2）→ `{ result: 'dsh', pairingSupported: false }`
+ * - 其余 HTTP 响应 → `{ result: 'foreign', pairingSupported: false }`
+ * - 连接失败/超时/拒绝 → `{ result: 'down', pairingSupported: false }`
  */
-export async function probeService(
+export async function probeServiceDetail(
   host: string,
   port: number,
   timeoutMs = 3000,
   fetchImpl: typeof fetch = fetch,
-): Promise<ProbeResult> {
+): Promise<ProbeDetail> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -36,22 +45,34 @@ export async function probeService(
       redirect: 'manual',
     });
     if (!res.ok) {
-      // 非 200：只有鉴权拒绝需要读 body 判定身份（401/403 body 极小），
+      // 非 200：只有鉴权拒绝需要读 body 判定身份（401/403 body 较小），
       // 其余错误（404/500 等）一律按“非 DSH”处理，不再消费 body。
       if (res.status === 401 || res.status === 403) {
         const body = await res.text();
-        return body.includes(DSH_AUTH_MARKER) ? 'dsh' : 'foreign';
+        const pairingSupported = body.includes(DSH_PAIRING_MARKER);
+        const isDsh = body.includes(DSH_AUTH_MARKER) || pairingSupported;
+        return { result: isDsh ? 'dsh' : 'foreign', pairingSupported };
       }
-      return 'foreign';
+      return { result: 'foreign', pairingSupported: false };
     }
     const body = await res.text();
-    return body.includes(DSH_MARKER) ? 'dsh' : 'foreign';
+    return { result: body.includes(DSH_MARKER) ? 'dsh' : 'foreign', pairingSupported: false };
   } catch {
     // 网络错误 / 超时中断：一律视为未运行
-    return 'down';
+    return { result: 'down', pairingSupported: false };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** 探测 host:port 上运行的服务（向后兼容接口，返回 ProbeResult） */
+export async function probeService(
+  host: string,
+  port: number,
+  timeoutMs = 3000,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ProbeResult> {
+  return (await probeServiceDetail(host, port, timeoutMs, fetchImpl)).result;
 }
 
 /** 端口被占用时自动替换的候选尝试次数（从原端口 +1 起依次探测） */

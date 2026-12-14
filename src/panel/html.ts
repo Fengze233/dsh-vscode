@@ -25,6 +25,8 @@ export interface BridgeTextDiff {
 /** 面板内按钮发回扩展的消息类型（含桥接跳转与握手回执三类） */
 export type PanelMessage =
   | { type: 'retry' }
+  | { type: 'authRequestPairing' }
+  | { type: 'authCancelPairing' }
   | { type: 'reconnect' }
   | { type: 'openExternal' }
   | { type: 'restart' }
@@ -444,7 +446,53 @@ export function remoteDisabledPage(t: T, ctx: PageCtx): string {
  * 用户不会看到本页）；粘贴启动日志里的 `dsh web: …` 网址（30 天一次）即可完成登录。
  * 输入框提交经 postMessage 交给扩展（扩展负责校验与兑换，不在页面内做任何逻辑）。
  */
-export function authRequiredPage(t: T, ctx: PageCtx): string {
+export interface AuthPageOpts {
+  /** 仅当探测到宿主暴露 `<dsh-device-pairing>` 能力时才渲染设备配对区块（避免 0.2.2 宿主出现 404 按钮） */
+  pairingSupported?: boolean;
+}
+
+export function authRequiredPage(t: T, ctx: PageCtx, opts: AuthPageOpts = {}): string {
+  const pairingEnabled = opts.pairingSupported === true;
+  const pairingScript = pairingEnabled
+    ? `
+const pairBtn = document.getElementById('pair-request-btn');
+const pairCancelBtn = document.getElementById('pair-cancel-btn');
+const pairStatus = document.getElementById('pair-status');
+const pairCodeEl = document.getElementById('pair-code');
+if (pairBtn) {
+  pairBtn.addEventListener('click', () => {
+    pairBtn.disabled = true;
+    if (pairStatus) pairStatus.textContent = ${JSON.stringify(t('panel.pairRequesting'))};
+    if (pairCodeEl) pairCodeEl.style.display = 'none';
+    vscode.postMessage({ type: 'authRequestPairing' });
+  });
+}
+if (pairCancelBtn) {
+  pairCancelBtn.addEventListener('click', () => {
+    vscode.postMessage({ type: 'authCancelPairing' });
+  });
+}
+window.addEventListener('message', (event) => {
+  const msg = event.data;
+  if (!msg || msg.type !== 'pairingUpdate') return;
+  if (msg.state === 'pending') {
+    if (pairBtn) pairBtn.style.display = 'none';
+    if (pairCancelBtn) pairCancelBtn.style.display = 'inline-block';
+    if (pairStatus) pairStatus.textContent = ${JSON.stringify(t('panel.pairCodeHint'))};
+    if (pairCodeEl) {
+      const c = String(msg.code || '');
+      pairCodeEl.textContent = c.length === 8 ? c.slice(0, 4) + ' ' + c.slice(4) : c;
+      pairCodeEl.style.display = 'block';
+    }
+  } else {
+    if (pairBtn) { pairBtn.style.display = 'inline-block'; pairBtn.disabled = false; }
+    if (pairCancelBtn) pairCancelBtn.style.display = 'none';
+    if (pairCodeEl) pairCodeEl.style.display = 'none';
+    if (pairStatus) pairStatus.textContent = msg.message || '';
+  }
+});
+`
+    : '';
   const inputScript = `
 // 注意：不得再次声明 vscode 实例——公共段（BUTTON_SCRIPT）已声明过它，
 // 顶层重复声明会抛 SyntaxError 使本脚本整体失效；这里直接复用外层 vscode。
@@ -462,8 +510,19 @@ if (btn) btn.addEventListener('click', submit);
 if (input) {
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
   input.focus();
-}
+}${pairingScript}
 `;
+  const pairingSection = pairingEnabled
+    ? `
+<hr style="border:none;border-top:1px solid var(--vscode-widget-border, rgba(128,128,128,0.25));margin:16px 0">
+<p style="font-weight:600;margin-bottom:4px">${t('panel.pairTitle')}</p>
+<p id="pair-status" style="font-size:12px;opacity:0.85;margin-top:0">${t('panel.pairDesc')}</p>
+<div id="pair-code" style="display:none;font-family:var(--vscode-editor-font-family, monospace);font-size:24px;font-weight:700;letter-spacing:0.15em;text-align:center;padding:10px;margin:8px 0;background:var(--vscode-editor-background);border:1px solid var(--vscode-widget-border, rgba(128,128,128,0.3));border-radius:4px"></div>
+<div style="text-align:center">
+<button id="pair-request-btn">${t('panel.pairBtn')}</button>
+<button id="pair-cancel-btn" style="display:none">${t('panel.pairCancel')}</button>
+</div>`
+    : '';
   return shell(
     ctx,
     t('panel.authTitle'),
@@ -480,7 +539,7 @@ if (input) {
 <div style="text-align:center">
 <button id="auth-submit">${t('panel.authSubmit')}</button>
 <button data-action="showLogs">${t('panel.showLogs')}</button>
-</div>
+</div>${pairingSection}
 </div>
 <script nonce="${ctx.nonce}">${inputScript}</script>`,
   );

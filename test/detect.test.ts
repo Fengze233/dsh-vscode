@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
-import { probeService, findFreePort } from '../src/service/detect';
+import { probeService, probeServiceDetail, findFreePort } from '../src/service/detect';
 
 /** 启动本地 HTTP 服务器并返回 { server, port } */
 async function serve(
@@ -129,4 +129,29 @@ test('findFreePort：候选超出 65535 提前停止并返回 null', async () =>
   };
   assert.equal(await findFreePort('127.0.0.1', 65535, 10, probe), null);
   assert.equal(calls, 0); // 65536 超出合法范围，一次都不探测
+});
+
+test('probeServiceDetail: 401 with dsh-device-pairing (DSH >=0.2.3 / 0.3.0) marks pairingSupported=true', async () => {
+  const fakeFetch = (async () =>
+    new Response('<!doctype html><html><body><dsh-device-pairing></dsh-device-pairing></body></html>', {
+      status: 401,
+      headers: { 'content-type': 'text/html' },
+    })) as unknown as typeof fetch;
+  assert.deepEqual(await probeServiceDetail('127.0.0.1', 3080, 1000, fakeFetch), {
+    result: 'dsh',
+    pairingSupported: true,
+  });
+  assert.equal(await probeService('127.0.0.1', 3080, 1000, fakeFetch), 'dsh');
+});
+
+test('probeServiceDetail: 401 with legacy dsh web text (0.2.2) marks pairingSupported=false', async () => {
+  const fakeFetch = (async () =>
+    new Response('dsh web authentication required; reopen the URL printed by dsh web.', {
+      status: 401,
+      headers: { 'content-type': 'text/plain' },
+    })) as unknown as typeof fetch;
+  assert.deepEqual(await probeServiceDetail('127.0.0.1', 3080, 1000, fakeFetch), {
+    result: 'dsh',
+    pairingSupported: false,
+  });
 });
