@@ -7,6 +7,10 @@
   DSH 的登录启动网址写入 `$DSH_HOME/.vscode-launch-url-<port>.json`（权限 `0600`）。
   扩展复用外部启动的 DSH 时自动读取该文件并完成登录，无需手动粘贴。安装器会按字节
   比较 Host 侧 `index.js`，已有桥接安装会在下次激活时刷新。
+- **DSH ≥0.2.3 / 0.3.0 设备配对（按能力探测门控）与灵活登录输入**：
+  - `probeServiceDetail()` 识别匿名 401/403 页面里的 `<dsh-device-pairing>` 标记，仅在宿主实际支持配对时才在登录页渲染「申请配对」入口（0.2.2 及更早版本保持不显示，避免 404）；
+  - 实现完整设备配对流（`POST /pairing/request`、`/pairing/status`、`/pairing/cancel`）并持久化签名会话 cookie；
+  - 登录框支持直接粘贴 43 位裸 token、`localhost` 别名以及 `--public-url` 链接并自动归一化到当前目标 `host:port`（不同回环端口仍保留原 host 触发不匹配提示）。
 
 ### 修复
 

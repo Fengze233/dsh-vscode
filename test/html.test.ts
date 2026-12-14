@@ -306,3 +306,14 @@ test('readyPage 在麦克风不可用时给出「用浏览器打开」提示（V
   const dismissed = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true }, 1, false);
   assert.ok(!dismissed.includes('id="dsh-mic-hint"'), '已关闭时不得再渲染提示块');
 });
+
+test('authRequiredPage 按 pairingSupported 门控设备配对区块（0.2.2 宿主不显示按钮）', () => {
+  const legacy = authRequiredPage(t, ctx());
+  assert.ok(!legacy.includes('pair-request-btn'), '默认/0.2.2 不应渲染配对按钮');
+  const disabled = authRequiredPage(t, ctx(), { pairingSupported: false });
+  assert.ok(!disabled.includes('pair-request-btn'), 'pairingSupported=false 不应渲染配对按钮');
+  const enabled = authRequiredPage(t, ctx(), { pairingSupported: true });
+  assert.ok(enabled.includes('id="pair-request-btn"'), 'pairingSupported=true 应渲染配对按钮');
+  assert.ok(enabled.includes('id="pair-code"'), 'pairingSupported=true 应渲染配对码容器');
+  assert.ok(enabled.includes('authRequestPairing'), 'pairingSupported=true 应绑定配对消息');
+});

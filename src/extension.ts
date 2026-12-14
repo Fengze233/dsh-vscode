@@ -5,7 +5,7 @@ import { join, dirname } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { initI18n, t } from './i18n';
 import { readConfig, buildChildEnv, type DshConfig } from './config';
-import { probeService } from './service/detect';
+import { probeServiceDetail } from './service/detect';
 import { createProcessRunner, findInPath, findInPathPosix, resolveDshPackageJsonPath } from './service/process';
 import { desktopRootFromShim } from './service/launcher';
 import { ServiceManager, type ManagerOptions } from './service/manager';
@@ -26,6 +26,12 @@ import {
   parseLaunchTarget,
   type SessionStore,
   type StoredSession,
+  createPairingTicket,
+  requestPairing,
+  pollPairingStatus,
+  cancelPairing,
+  normalizeAuthInput,
+  type PairingTicket,
 } from './service/session';
 import type { AuthUiState, PanelProviderUiOpts } from './panel/provider';
 import {
@@ -402,6 +408,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // 自启场景全自动：子进程 stdout 捕获启动网址 → 自动兑换 → 用户无感；
   // 外部启动场景：面板显示「需要登录」引导页，粘贴一次启动网址（30 天一次，见 authRequiredPage）。
   let authSessionState: AuthUiState = 'pending';
+  let authPairingSupported = false;
   let authBusy = false; // runAuthOnce 防并发
   let retryTimer: NodeJS.Timeout | undefined;
   context.subscriptions.push({ dispose: () => clearTimeout(retryTimer) });
@@ -474,6 +481,19 @@ export function activate(context: vscode.ExtensionContext): void {
    * 3. 有启动网址但无 token（≤0.1.1 无鉴权）→ ok（不需要会话）；
    * 4. 都没有（外部启动的 DSH）→ needed（面板显示登录引导页）。
    */
+  /** 探测当前服务是否暴露 `<dsh-device-pairing>`，决定「需要登录」页是否渲染配对按钮 */
+  async function refreshPairingCapability(): Promise<void> {
+    if (manager === null) {
+      authPairingSupported = false;
+      return;
+    }
+    const { host, port } = manager.getTarget();
+    const detail = await probeServiceDetail(host, port, 3000, fetch);
+    if (detail.result === 'dsh') {
+      authPairingSupported = detail.pairingSupported;
+    }
+  }
+
   async function runAuthOnce(silent = false, retry = 0): Promise<void> {
     if (authBusy || manager?.getSnapshot().state !== 'ready') return;
     clearTimeout(retryTimer);
@@ -518,6 +538,7 @@ export function activate(context: vscode.ExtensionContext): void {
           authSessionState = 'ok';
         } else {
           appendLog(`[auth] 启动网址兑换失败：${r.reason}`);
+          await refreshPairingCapability();
           authSessionState = 'needed'; // 网址已失效：面板引导用户粘贴最新启动网址
         }
       } else {
@@ -532,6 +553,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         // 服务在运行且宽限已过仍无启动网址：外部启动的 DSH ≥0.1.2 → 面板显示登录引导
         appendLog('[auth] DSH 服务在运行但扩展没有会话（由外部启动）：面板将显示登录引导');
+        await refreshPairingCapability();
         authSessionState = 'needed';
       }
       ensureProxyStarted();
@@ -574,17 +596,15 @@ export function activate(context: vscode.ExtensionContext): void {
    */
   async function handleAuthUrlSubmit(rawUrl: string): Promise<void> {
     try {
-      // 容错：用户可能粘贴整行（带 dsh web: 前缀/尾部文本），取第一个 http(s) 网址段
-      const m = /https?:\/\/[^\s]+/.exec(rawUrl);
-      if (m === null) {
+      const target = serviceAuthority();
+      const launch = normalizeAuthInput(rawUrl, target);
+      if (launch === null) {
         void vscode.window.showErrorMessage(t('msg.authBadUrl'));
         return;
       }
-      const rawLaunch = m[0];
-      const target = serviceAuthority();
       let url: URL;
       try {
-        url = new URL(rawLaunch);
+        url = new URL(launch);
       } catch {
         void vscode.window.showErrorMessage(t('msg.authBadUrl'));
         return;
@@ -593,26 +613,13 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showErrorMessage(t('msg.authBadUrl'));
         return;
       }
-      const hasToken = (url.searchParams.get('token') ?? '') !== '';
-      // 带 token 的启动网址可来自 --public-url 的公网/反代地址：token 是进程级的，
-      // 统一改写到本地回环目标后再兑换，cookie 才会按本地 authority 签发。
-      const targetInfo = manager!.getTarget();
-      const launch = hasToken
-        ? localizeLaunchUrl(rawLaunch, targetInfo.host, targetInfo.port)
-        : rawLaunch;
-      if (launch === null) {
+      // host:port 必须与正在运行的服务一致（防止粘贴了另一台 DSH 的启动网址）；
+      // 带 token 的公网/反代地址已由 normalizeAuthInput 改写到本地目标。
+      if (url.host !== target) {
         void vscode.window.showWarningMessage(t('msg.authMismatch', { urlHost: url.host, targetHost: target }));
         return;
       }
-      if (hasToken && url.host !== target) {
-        appendLog(`[auth] 启动网址 host=${url.host} 非本地地址，已改写为 ${target} 完成本地 token 交换`);
-      }
-      if (!hasToken) {
-        // 裸地址（≤0.1.1 外部启动的 dsh 打印无 token）：仅接受与本地目标一致的地址。
-        if (url.host !== target) {
-          void vscode.window.showWarningMessage(t('msg.authMismatch', { urlHost: url.host, targetHost: target }));
-          return;
-        }
+      if (!url.searchParams.has('token')) {
         // 裸地址（≤0.1.1 外部启动的 dsh 打印无 token）：探测 200 = 无鉴权服务，直接可用；
         // 若返回 401 则说明服务带鉴权，必须提供完整启动网址
         try {
@@ -640,6 +647,85 @@ export function activate(context: vscode.ExtensionContext): void {
     } catch (err) {
       void vscode.window.showErrorMessage(t('msg.authRejected', { reason: String(err) }));
     }
+  }
+
+  // —— 设备配对流程（DSH >=0.2.3-alpha.2 / 0.3.0，经 <dsh-device-pairing> 探测门控）——
+  let activePairing: { ticket: PairingTicket; authority: string; timer: ReturnType<typeof setTimeout> | null; cancelled: boolean } | null = null;
+
+  function broadcastPairing(payload: { state: 'pending' | 'idle' | 'error'; code?: string; message?: string }): void {
+    for (const p of panels) p.postPairingUpdate(payload);
+  }
+
+  function stopPairingState(): void {
+    if (activePairing?.timer) clearTimeout(activePairing.timer);
+    if (activePairing) activePairing.cancelled = true;
+    activePairing = null;
+  }
+
+  async function handlePairingCancel(): Promise<void> {
+    const cur = activePairing;
+    stopPairingState();
+    broadcastPairing({ state: 'idle', message: t('panel.pairDesc') });
+    if (cur) {
+      await cancelPairing(cur.authority, cur.ticket, { fetchImpl: fetch });
+    }
+  }
+
+  async function handlePairingRequest(): Promise<void> {
+    stopPairingState();
+    const authority = serviceAuthority();
+    const ticket = createPairingTicket();
+    const stateObj = { ticket, authority, timer: null as ReturnType<typeof setTimeout> | null, cancelled: false };
+    activePairing = stateObj;
+
+    const req = await requestPairing(authority, ticket, { fetchImpl: fetch });
+    if (stateObj.cancelled || activePairing !== stateObj) return;
+    if (req.status !== 'ok') {
+      activePairing = null;
+      const message =
+        req.status === 'busy'
+          ? t('panel.pairBusy')
+          : req.status === 'unavailable'
+            ? t('panel.pairUnavailable')
+            : req.reason;
+      broadcastPairing({ state: 'error', message });
+      return;
+    }
+
+    appendLog(`[auth] 设备配对已发起（${authority}，配对码：${req.code}）`);
+    broadcastPairing({ state: 'pending', code: req.code });
+
+    const schedulePoll = (delayMs: number) => {
+      if (stateObj.cancelled || activePairing !== stateObj) return;
+      stateObj.timer = setTimeout(async () => {
+        if (stateObj.cancelled || activePairing !== stateObj) return;
+        const poll = await pollPairingStatus(authority, ticket, { fetchImpl: fetch, store: sessionStore });
+        if (stateObj.cancelled || activePairing !== stateObj) return;
+        if (poll.status === 'completed') {
+          activePairing = null;
+          markAuthReady(`http://${authority}/`, `[auth] 设备配对成功（${poll.authority}，有效期至 ${new Date(poll.expiresAt).toLocaleString()}）`);
+          void vscode.window.showInformationMessage(t('msg.authOk'));
+          return;
+        }
+        if (poll.status === 'pending') {
+          schedulePoll(poll.retryAfterMs ?? req.pollIntervalMs);
+          return;
+        }
+        activePairing = null;
+        const msg =
+          poll.status === 'denied'
+            ? t('panel.pairDenied')
+            : poll.status === 'expired'
+              ? t('panel.pairExpired')
+              : poll.status === 'unavailable'
+                ? t('panel.pairUnavailable')
+                : poll.status === 'error'
+                  ? poll.reason
+                  : t('panel.pairDesc');
+        broadcastPairing({ state: poll.status === 'cancelled' ? 'idle' : 'error', message: msg });
+      }, delayMs);
+    };
+    schedulePoll(req.pollIntervalMs);
   }
 
   // 会话「本轮改动」卡片：VS Code 原生 diff（基线 git HEAD；非 git 工作区回退打开文件）
@@ -675,6 +761,9 @@ export function activate(context: vscode.ExtensionContext): void {
     frameBaseOverride: () =>
       authProxyStarted && authSessionState === 'ok' && manager?.getSnapshot().state === 'ready' ? (authProxy?.baseUrl ?? null) : null,
     onAuthUrlSubmit: (url) => void handleAuthUrlSubmit(url),
+    pairingSupported: () => authPairingSupported,
+    onPairingRequest: () => void handlePairingRequest(),
+    onPairingCancel: () => void handlePairingCancel(),
     // 面板缩放：由 dsh.panel.zoomLevel 驱动（issue #8）
     zoomLevel: () => readConfig().config.panelZoomLevel,
     // 麦克风提示：关闭一次即永久记住（globalState 跨窗口），下次不再渲染
@@ -710,7 +799,13 @@ export function activate(context: vscode.ExtensionContext): void {
   resolveUserDisplayUrlImpl = resolveUserDisplayUrl;
 
   manager = new ServiceManager(toManagerOptions(config), {
-    probeService,
+    probeService: async (host, port, timeoutMs) => {
+      const detail = await probeServiceDetail(host, port, timeoutMs, fetch);
+      if (detail.result === 'dsh') {
+        authPairingSupported = detail.pairingSupported;
+      }
+      return detail.result;
+    },
     processRunner: createProcessRunner(),
     log: (line) => appendLog(line),
     // 端口被占用自动临时替换成功：弹窗告知用户新端口（仅本次会话，配置未变）
@@ -1026,6 +1121,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (e.affectsConfiguration('dsh')) onConfigChanged();
     }),
+    { dispose: () => stopPairingState() },
     { dispose: () => manager?.dispose() },
   );
 

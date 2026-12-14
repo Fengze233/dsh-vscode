@@ -31,6 +31,12 @@ export interface PanelProviderUiOpts {
   frameBaseOverride?: () => string | null;
   /** 「需要登录」页提交启动网址的回调（扩展校验并兑换） */
   onAuthUrlSubmit?: (url: string) => void;
+  /** 当前运行中的 DSH 宿主是否暴露 `<dsh-device-pairing>` 能力（未探测到时隐藏配对入口） */
+  pairingSupported?: () => boolean;
+  /** 发起设备配对请求（DSH >=0.2.3-alpha.2 / 0.3.0） */
+  onPairingRequest?: () => void;
+  /** 取消设备配对请求 */
+  onPairingCancel?: () => void;
   /** 面板缩放 getter（dsh.panel.zoomLevel，issue #8；缺省 1 = 不缩放） */
   zoomLevel?: () => number;
   /** 是否渲染「面板内无法使用麦克风」提示（false = 用户已永久关闭） */
@@ -179,6 +185,11 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     void this.handleStateChange();
   }
 
+  /** 向当前已挂载的 webview 推送设备配对状态更新 */
+  postPairingUpdate(payload: { state: 'pending' | 'idle' | 'error'; code?: string; message?: string }): void {
+    void this.webview?.postMessage({ type: 'pairingUpdate', ...payload });
+  }
+
   resolveWebviewView(view: vscode.WebviewView): void {
     this.resolveWebview(view.webview);
   }
@@ -319,6 +330,12 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'authSubmitLaunchUrl':
         // 「需要登录」引导页提交的启动网址：转交扩展校验与兑换（成败反馈在扩展侧提示）
         this.ui.onAuthUrlSubmit?.(msg.url);
+        break;
+      case 'authRequestPairing':
+        this.ui.onPairingRequest?.();
+        break;
+      case 'authCancelPairing':
+        this.ui.onPairingCancel?.();
         break;
       case 'bridgeCopyText':
         // 桥接剪贴板消息：VS Code 会拦截跨源 iframe 的原生 clipboard API，
@@ -563,7 +580,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
             break;
           }
           if (authState === 'needed') {
-            html = authRequiredPage(t, ctx);
+            html = authRequiredPage(t, ctx, { pairingSupported: this.ui.pairingSupported?.() === true });
             break;
           }
           // iframe 与 CSP 必须同源：先定最终加载地址（解析后的本地可达 URL），
