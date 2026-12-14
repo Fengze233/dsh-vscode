@@ -216,37 +216,36 @@ export function shouldResetHandshake(
  * （issue #30/#31 的排查正是靠「到底用了哪个 dsh」这一行）。
  */
 function logEnvironmentInfo(config: DshConfig): void {
-  appendLog('=== DSH 扩展环境信息 ===');
-  appendLog(`扩展版本: ${extensionContext?.extension.packageJSON.version ?? '未知'}`);
-  appendLog(`VS Code 版本: ${vscode.version}`);
-  appendLog(`平台: ${process.platform} (${process.arch})`);
+  appendLog(t('log.envHeader'));
+  appendLog(t('log.extVersion', { value: extensionContext?.extension.packageJSON.version ?? t('log.unknown') }));
+  appendLog(t('log.vscodeVersion', { value: vscode.version }));
+  appendLog(t('log.platform', { value: `${process.platform} (${process.arch})` }));
   const electronVersion = (process.versions as { electron?: string }).electron;
-  appendLog(`宿主 Node: ${process.version}${electronVersion ? ` / Electron ${electronVersion}` : ''}`);
+  appendLog(t('log.hostNode', { value: `${process.version}${electronVersion ? ` / Electron ${electronVersion}` : ''}` }));
   const dshInfo = describeDshExecutable(config);
-  appendLog(`dsh 可执行文件: ${dshInfo.path ?? '未定位'}`);
-  appendLog(`dsh 版本: ${dshInfo.version ?? '未知'}`);
+  appendLog(t('log.dshExecutable', { value: dshInfo.path ?? t('log.notLocated') }));
+  appendLog(t('log.dshVersion', { value: dshInfo.version ?? t('log.unknown') }));
   // 实际启动来源与入口：由 process runner 的 lastStart 提供（未启动时明确标注）
   const lastStart = manager?.lastStart ?? null;
-  appendLog(`dsh 启动来源: ${lastStart?.source ?? '未启动'}`);
-  appendLog(`dsh 实际入口: ${lastStart?.command ?? '未定位'}${lastStart ? ` ${JSON.stringify(lastStart.args.slice(0, 2))}` : ''}`);
-  appendLog(
-    `配置: profile=${config.profile} launchPreference=${config.launchPreference} ` +
-    `desktopCommandPath=${config.desktopCommandPath || '(空，自动探测)'} ` +
+  appendLog(t('log.dshStartSource', { value: lastStart?.source ?? t('log.notStarted') }));
+  appendLog(t('log.dshActualEntry', { value: `${lastStart?.command ?? t('log.notLocated')}${lastStart ? ` ${JSON.stringify(lastStart.args.slice(0, 2))}` : ''}` }));
+  const cfgLine =
+    `profile=${config.profile} launchPreference=${config.launchPreference} ` +
+    `desktopCommandPath=${config.desktopCommandPath || t('log.emptyAuto')} ` +
     `host=${config.host} port=${config.port} autoStart=${config.autoStart} stopOnExit=${config.stopOnExit} ` +
-    `bridgeEnabled=${config.bridgeEnabled} extraArgs=${JSON.stringify(config.extraArgs)} ` +
-    `executablePath=${config.executablePath || '(空)'}`,
-  );
-  appendLog(`工作区: ${vscode.workspace.workspaceFolders?.map((f) => f.uri.fsPath).join(', ') || '(无)'}`);
+    `bridgeEnabled=${config.bridgeEnabled} language=${config.language} extraArgs=${JSON.stringify(config.extraArgs)} ` +
+    `executablePath=${config.executablePath || t('log.empty')}`;
+  appendLog(t('log.configLine', { value: cfgLine }));
+  appendLog(t('log.workspace', { value: vscode.workspace.workspaceFolders?.map((f) => f.uri.fsPath).join(', ') || t('log.none') }));
   appendLog('=============================');
 }
 
 /** 插件激活：VS Code 启动完成后调用 */
 export function activate(context: vscode.ExtensionContext): void {
-  // 语言规则：vscode.env.language 以 zh- 开头 → 中文，其余一律英文
-  initI18n(vscode.env.language);
-  output = vscode.window.createOutputChannel('DSH');
-
   const { config, errors } = readConfig();
+  // 语言规则：支持 dsh.language 显式覆盖，默认 auto（zh-* → 中文，其余一律英文）
+  initI18n(vscode.env.language, config.language);
+  output = vscode.window.createOutputChannel('DSH');
   for (const err of errors) appendLog(`[config] ${err}`);
 
   extensionContext = context;
@@ -465,12 +464,12 @@ export function activate(context: vscode.ExtensionContext): void {
     void proxy.start().then(() => {
       if (authProxy !== proxy) return; // 启动期间已被停用/替换：不置位、不刷新
       authProxyStarted = true;
-      appendLog(`[proxy] 本地代办就绪 http://127.0.0.1:${proxy.port}`);
+      appendLog(t('log.proxyReady', { port: proxy.port }));
       refreshPanels();
     }).catch((err) => {
       // 代理启动失败（端口被占等罕见）：记日志并复位，下次会话判定/兑换时重试
       if (authProxy === proxy) authProxy = null;
-      appendLog(`[proxy] 本地代办启动失败: ${String(err)}`);
+      appendLog(t('log.proxyFailed', { error: String(err) }));
     });
   }
 
@@ -525,19 +524,19 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       if (launch !== null && parseLaunchTarget(launch) === null) {
         // 旧版 dsh（≤0.1.1）：启动网址无 token，无鉴权，直接可用
-        appendLog('[auth] dsh 无浏览器鉴权（≤0.1.1），无需会话');
+        appendLog(t('log.authNoAuthLegacy'));
         authSessionState = 'ok';
       } else if (launch !== null) {
         const r = await exchangeSession(launch, { fetchImpl: fetch, store: sessionStore });
         if (manager?.getSnapshot().state !== 'ready' || serviceAuthority() !== authority) return;
         if (r.status === 'ok') {
-          appendLog(`[auth] 会话兑换成功（${r.authority}，有效期至 ${new Date(r.expiresAt).toLocaleString()}）`);
+          appendLog(t('log.authExchanged', { authority: r.authority, expires: new Date(r.expiresAt).toLocaleString() }));
           authSessionState = 'ok';
         } else if (r.status === 'no-auth') {
-          appendLog('[auth] dsh 无浏览器鉴权，无需会话');
+          appendLog(t('log.authNoAuth'));
           authSessionState = 'ok';
         } else {
-          appendLog(`[auth] 启动网址兑换失败：${r.reason}`);
+          appendLog(t('log.authExchangeFailed', { reason: r.reason }));
           await refreshPairingCapability();
           authSessionState = 'needed'; // 网址已失效：面板引导用户粘贴最新启动网址
         }
@@ -546,22 +545,22 @@ export function activate(context: vscode.ExtensionContext): void {
           // stdout 的启动网址可能晚于 HTTP 就绪到达（dsh 全量插件 boot 后才 announce）：
           // 先保持 pending，宽限 2.5s 后重判——期间 URL 到达则自动兑换，仍未到才是外部启动
           launchGraceUsed = true;
-          appendLog('[auth] 服务已就绪但启动网址尚未到达，等待 2.5s 后重判…');
+          appendLog(t('log.authWaitingLaunchUrl'));
           setTimeout(() => void runAuthOnce(), 2500);
           refreshPanels();
           return;
         }
         // 服务在运行且宽限已过仍无启动网址：外部启动的 DSH ≥0.1.2 → 面板显示登录引导
-        appendLog('[auth] DSH 服务在运行但扩展没有会话（由外部启动）：面板将显示登录引导');
+        appendLog(t('log.authExternalNeeded'));
         await refreshPairingCapability();
         authSessionState = 'needed';
       }
       ensureProxyStarted();
       if (!silent || authSessionState === 'needed') refreshPanels();
-    } catch {
+    } catch (err) {
       // 兑换的网络级异常（瞬时断连等）：不能把面板卡在 pending；仅当服务仍就绪时延时重试
       const delay = Math.min(3000 * 2 ** retry, 30000);
-      appendLog(`[auth] 会话判定异常（${delay / 1000} 秒后自动重试）`);
+      appendLog(t('log.authProbeError', { error: String(err), seconds: delay / 1000 }));
       if (manager?.getSnapshot().state === 'ready' && serviceAuthority() === authority) {
         retryTimer = setTimeout(() => {
           retryTimer = undefined;
@@ -625,7 +624,7 @@ export function activate(context: vscode.ExtensionContext): void {
         try {
           const res = await fetch(launch, { redirect: 'manual', signal: AbortSignal.timeout(3000) });
           if (res.status === 200) {
-            markAuthReady(launch, '[auth] 裸地址探测为无鉴权 DSH（≤0.1.1），无需会话');
+            markAuthReady(launch, t('log.authBareNoAuth'));
             return;
           }
         } catch {
@@ -636,10 +635,10 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       const r = await exchangeSession(launch, { fetchImpl: fetch, store: sessionStore });
       if (r.status === 'ok') {
-        markAuthReady(launch, `[auth] 手动登录成功（${r.authority}，有效期至 ${new Date(r.expiresAt).toLocaleString()}）`);
+        markAuthReady(launch, t('log.authManualOk', { authority: r.authority, expires: new Date(r.expiresAt).toLocaleString() }));
         void vscode.window.showInformationMessage(t('msg.authOk'));
       } else if (r.status === 'no-auth') {
-        markAuthReady(launch, '[auth] dsh 无浏览器鉴权，无需会话');
+        markAuthReady(launch, t('log.authNoAuth'));
       } else {
         void vscode.window.showErrorMessage(t('msg.authRejected', { reason: r.reason }));
         refreshPanels(); // 保持 needed 引导页，用户可重试
@@ -776,7 +775,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ...(bootstrapWorkspace === undefined ? {} : { bootstrapWorkspace }),
     // v0.5.1：绑定结果写进输出通道（DSH: 复制日志 可见），失败原因由桥接带回
     onWorkspaceBootstrapAck: (ok, reason) => {
-      appendLog(`[workspace] 新标签页工作区绑定${ok ? '完成' : '未完成'}${reason ? `（${reason}）` : ''}`);
+      appendLog(t(ok ? 'log.workspaceBindDone' : 'log.workspaceBindIncomplete', { detail: reason ? ` (${reason})` : '' }));
     },
   });
 
@@ -815,7 +814,7 @@ export function activate(context: vscode.ExtensionContext): void {
     // 捕获子进程 stdout 打印的启动网址（dsh web: http://…/?token=…）→ 自动会话兑换
     onLaunchUrl: (url) => {
       latestLaunchUrl = url;
-      appendLog('[auth] 已捕获 DSH 启动网址（含登录 token），将自动完成登录');
+      appendLog(t('log.authCapturedLaunchUrl'));
       if (manager?.getSnapshot().state === 'ready') void runAuthOnce();
       // 未就绪：ready 的 onChange 里统一执行 runAuthOnce
     },
@@ -832,10 +831,10 @@ export function activate(context: vscode.ExtensionContext): void {
    * 每次渲染 ready 页都可能被调用（直到桥接回执），所以同一行日志可能出现 2~3 次；
    * 绑定结果由桥接回执另行记录。
    */
-  const workspaceBootstrapGetter = (surface: string): (() => boolean) => (): boolean => {
+  const workspaceBootstrapGetter = (surfaceKey: 'log.surfaceLeftSidebar' | 'log.surfaceRightSidebar' | 'log.surfaceEditorTab'): (() => boolean) => (): boolean => {
     const autoOpen = readConfig().config.workspaceAutoOpen;
     const root = workspaceRootGetter();
-    appendLog(`[workspace] ${surface}请求绑定工作区: autoOpen=${autoOpen} root=${root ?? '(未打开工作区文件夹)'}`);
+    appendLog(t('log.workspaceBindRequest', { surface: t(surfaceKey), autoOpen: String(autoOpen), root: root ?? t('log.noWorkspaceFolder') }));
     return autoOpen && root !== undefined;
   };
 
@@ -863,7 +862,7 @@ export function activate(context: vscode.ExtensionContext): void {
     remoteEnabledGetter, // remoteEnabled：dsh.remote.enabled 驱动远程隧道（开启后才接线）
     resolveExternalUrl, // resolveExternalUrl：远程窗口的 URL 隧道解析
     imageFallbackGetter, // imageFallback：dsh.image.fallback 驱动图片降级
-    panelUi(workspaceBootstrapGetter('左侧边栏')), // 活动栏入口也绑定一次工作区
+    panelUi(workspaceBootstrapGetter('log.surfaceLeftSidebar')), // 活动栏入口也绑定一次工作区
   );
   panelSecondary = new DshPanelProvider(
     manager,
@@ -874,7 +873,7 @@ export function activate(context: vscode.ExtensionContext): void {
     remoteEnabledGetter,
     resolveExternalUrl,
     imageFallbackGetter,
-    panelUi(workspaceBootstrapGetter('右侧边栏')), // 辅助侧边栏入口同样绑定
+    panelUi(workspaceBootstrapGetter('log.surfaceRightSidebar')), // 辅助侧边栏入口同样绑定
   );
   panels.push(panelPrimary, panelSecondary);
 
@@ -908,7 +907,7 @@ export function activate(context: vscode.ExtensionContext): void {
     if (existing !== undefined) return existing;
     // 只对新标签页下发绑定请求；provider 在收到桥接的「绑定完成」回执后自动停止下发。
     // 恢复的标签页不传这个 getter（不触发）；侧边栏入口已在各自 provider 上独立接线。
-    const bootstrapWorkspace = fresh ? workspaceBootstrapGetter('编辑区标签页') : undefined;
+    const bootstrapWorkspace = fresh ? workspaceBootstrapGetter('log.surfaceEditorTab') : undefined;
     const provider = new DshPanelProvider(
       manager!,
       undefined, // 编辑区入口不重复弹「移到右侧栏」的一次性引导
@@ -1053,7 +1052,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
   };
 
-  new StatusBarController(manager);
+  const statusBar = new StatusBarController(manager);
 
   // 服务就绪后启动握手超时（若面板已打开）；并执行会话判定/兑换（自启自动、外部服务→登录引导页）
   manager.onChange((s) => {
@@ -1119,8 +1118,14 @@ export function activate(context: vscode.ExtensionContext): void {
           handshakeOk = undefined;
         }
       }
+      if (e.affectsConfiguration('dsh.language')) {
+        initI18n(vscode.env.language, readConfig().config.language);
+        statusBar.refresh();
+        refreshPanels();
+      }
       if (e.affectsConfiguration('dsh')) onConfigChanged();
     }),
+    statusBar,
     { dispose: () => stopPairingState() },
     { dispose: () => manager?.dispose() },
   );

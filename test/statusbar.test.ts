@@ -62,3 +62,21 @@ test('状态栏：运行中不着色、状态进 tooltip，停止中不得显示
 
   controller.dispose();
 });
+
+test('statusBar.refresh() 在切换语言后立即刷新 tooltip 文案', (t0) => {
+  initI18n('en', 'en');
+  const snapshot: ServiceSnapshot = { state: 'ready', url: null, error: null, owned: true };
+  const manager = {
+    getSnapshot: () => snapshot,
+    onChange: () => () => {},
+  };
+  const item: FakeItem = { text: '', show: () => {}, dispose: () => {} };
+  t0.mock.method(vscodeStub.window, 'createStatusBarItem', () => item);
+  const controller = new StatusBarController(manager as never);
+  assert.equal(item.tooltip, 'DSH: Running');
+  initI18n('en', 'zh-cn');
+  controller.refresh();
+  assert.equal(item.tooltip, 'DSH: 运行中');
+  controller.dispose();
+  initI18n('en', 'auto');
+});

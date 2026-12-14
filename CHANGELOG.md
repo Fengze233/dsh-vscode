@@ -11,6 +11,7 @@
   - `probeServiceDetail()` 识别匿名 401/403 页面里的 `<dsh-device-pairing>` 标记，仅在宿主实际支持配对时才在登录页渲染「申请配对」入口（0.2.2 及更早版本保持不显示，避免 404）；
   - 实现完整设备配对流（`POST /pairing/request`、`/pairing/status`、`/pairing/cancel`）并持久化签名会话 cookie；
   - 登录框支持直接粘贴 43 位裸 token、`localhost` 别名以及 `--public-url` 链接并自动归一化到当前目标 `host:port`（不同回环端口仍保留原 host 触发不匹配提示）。
+- **扩展显示语言覆盖（`dsh.language`）与完整英文日志/右键菜单本地化**：新增 `dsh.language`（`auto` / `en` / `zh-cn`）设置，支持不改 VS Code 界面语言独立切换扩展日志、状态栏 tooltip 与面板提示语言，修改设置后即时刷新；同步把 Output 通道日志与桥接右键菜单（`Copy` / `Paste` / `Cut` / `Select All` / `Undo` / `Redo`）纳入中英双语本地化，简体中文体验保持不变。
 
 ### 修复
 
@@ -24,7 +25,7 @@
 
 ### 测试
 
-测试用例共 436 个；本地 Windows 验证 434 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
+测试用例共 457 个；本地 Windows 验证 434 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
 
 ## [0.5.2] - 2026-12-13
 
