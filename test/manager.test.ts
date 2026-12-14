@@ -189,13 +189,14 @@ test('自动启动成功：down,down,dsh → ready(owned=true)，状态序列正
   h.manager.dispose();
 });
 
-test('启动超时：failed + err.startTimeout', async () => {
+test('启动超时：failed + err.startTimeout，并停掉自己拉起的子进程（避免下次复用陈旧实例）', async () => {
   const h = makeHarness();
   h.probeQueue = ['down'];
   const s = await h.manager.ensureRunning();
   assert.equal(s.state, 'failed');
   assert.equal(s.error, 'err.startTimeout');
   assert.equal(s.errorVars?.seconds, 0); // startTimeoutMs=50 → round(50/1000)=0（dsh.startTimeoutMs 默认 45 秒）
+  assert.ok(h.child !== null && h.child.killed.length > 0, '超时后应收掉子进程（否则下次启动会复用它、拿不到 launch URL）');
   h.manager.dispose();
 });
 
