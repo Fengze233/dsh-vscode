@@ -307,7 +307,7 @@ npm run package       # 打包 .vsix
 - **从资源管理器 Shift+拖拽（VS Code 上游问题）**：自 1.140 起，资源管理器拖拽不再向 webview 投递 `dragenter`/`dragover`/`drop`（[microsoft/vscode#339278](https://github.com/microsoft/vscode/issues/339278)）。请从系统文件管理器拖入，或在输入框里输入 `@`。跟踪于 [issue #37](https://github.com/Fengze233/dsh-vscode/issues/37)。
 - **面板内无法使用麦克风**：VS Code 的 webview iframe 没有委托 `microphone`，DSH 的语音输入在面板里不可用；需要语音时用 `DSH: 在浏览器中打开`。
 - **图片降级需要工作区文件夹**：图片缓存在工作区根下；没有打开文件夹时该能力不可用。
-- **外部启动的 DSH（≥ 0.1.2）**：插件读不到别的进程的日志，首次登录需要粘贴一次启动网址（之后最长 30 天）。
+- **外部启动的 DSH（≥ 0.1.2）**：profile 中装有本扩展的桥接插件时，其 Host 侧会自动把当前登录网址写入 `$DSH_HOME/.vscode-launch-url-<port>.json`（权限 0600），扩展无需粘贴即可自动登录；未安装桥接时粘贴一次启动网址即可（之后最长 30 天），`--public-url` 公网地址会自动改写到本地目标。
 
 ## 🌐 社区
 

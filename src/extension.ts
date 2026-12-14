@@ -9,6 +9,7 @@ import { probeService } from './service/detect';
 import { createProcessRunner, findInPath, findInPathPosix, resolveDshPackageJsonPath } from './service/process';
 import { desktopRootFromShim } from './service/launcher';
 import { ServiceManager, type ManagerOptions } from './service/manager';
+import { localizeLaunchUrl, readBridgeLaunchUrl } from './service/launchUrl';
 import { DshPanelProvider } from './panel/provider';
 import { DiffViewer } from './panel/diff-view';
 import { ChangesSummaryCache } from './bridge/changes-cache';
@@ -488,7 +489,22 @@ export function activate(context: vscode.ExtensionContext): void {
         refreshPanels();
         return;
       }
-      const launch = latestLaunchUrl;
+      let launch = latestLaunchUrl;
+      if (launch === null) {
+        const snapshot = manager?.getSnapshot();
+        // 仅外部启动的服务读取 bridge 自动发现文件；自启进程的 stdout 才是权威来源。
+        // 不提前写入 latestLaunchUrl，避免旧凭据兑换失败后挡住后续重试读取新文件。
+        if (snapshot?.state === 'ready' && snapshot.owned === false) {
+          const { host, port } = manager!.getTarget();
+          const dshHome = process.env.DSH_HOME || join(homedir(), '.dsh');
+          const discovered = readBridgeLaunchUrl(dshHome, port);
+          const localized = discovered === null ? null : localizeLaunchUrl(discovered, host, port);
+          if (localized !== null) {
+            launch = localized;
+            appendLog(`[auth] 从 bridge 启动网址文件自动发现外部 DSH 登录地址（port=${port}）`);
+          }
+        }
+      }
       if (launch !== null && parseLaunchTarget(launch) === null) {
         // 旧版 dsh（≤0.1.1）：启动网址无 token，无鉴权，直接可用
         appendLog('[auth] dsh 无浏览器鉴权（≤0.1.1），无需会话');
@@ -556,11 +572,11 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showErrorMessage(t('msg.authBadUrl'));
         return;
       }
-      const launch = m[0];
+      const rawLaunch = m[0];
       const target = serviceAuthority();
       let url: URL;
       try {
-        url = new URL(launch);
+        url = new URL(rawLaunch);
       } catch {
         void vscode.window.showErrorMessage(t('msg.authBadUrl'));
         return;
@@ -569,12 +585,26 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showErrorMessage(t('msg.authBadUrl'));
         return;
       }
-      // host:port 必须与正在运行的服务一致（防止粘贴了另一台 DSH 的启动网址）
-      if (url.host !== target) {
+      const hasToken = (url.searchParams.get('token') ?? '') !== '';
+      // 带 token 的启动网址可来自 --public-url 的公网/反代地址：token 是进程级的，
+      // 统一改写到本地回环目标后再兑换，cookie 才会按本地 authority 签发。
+      const targetInfo = manager!.getTarget();
+      const launch = hasToken
+        ? localizeLaunchUrl(rawLaunch, targetInfo.host, targetInfo.port)
+        : rawLaunch;
+      if (launch === null) {
         void vscode.window.showWarningMessage(t('msg.authMismatch', { urlHost: url.host, targetHost: target }));
         return;
       }
-      if (!url.searchParams.has('token')) {
+      if (hasToken && url.host !== target) {
+        appendLog(`[auth] 启动网址 host=${url.host} 非本地地址，已改写为 ${target} 完成本地 token 交换`);
+      }
+      if (!hasToken) {
+        // 裸地址（≤0.1.1 外部启动的 dsh 打印无 token）：仅接受与本地目标一致的地址。
+        if (url.host !== target) {
+          void vscode.window.showWarningMessage(t('msg.authMismatch', { urlHost: url.host, targetHost: target }));
+          return;
+        }
         // 裸地址（≤0.1.1 外部启动的 dsh 打印无 token）：探测 200 = 无鉴权服务，直接可用；
         // 若返回 401 则说明服务带鉴权，必须提供完整启动网址
         try {

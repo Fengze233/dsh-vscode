@@ -591,6 +591,20 @@ test('stdout 网址端口与当前目标端口不一致（如残留旧端口输�
   h.manager.dispose();
 });
 
+test('stdout 打印 --public-url 公网启动网址 → 改写到当前本地目标后交给 onLaunchUrl', async () => {
+  const launchUrls: string[] = [];
+  const h = makeHarness(undefined, { onLaunchUrl: (u) => launchUrls.push(u) });
+  h.probeQueue = ['foreign', 'down', 'dsh'];
+  const done = h.manager.ensureRunning();
+  await waitFor(() => h.child !== null);
+  const token = 'ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
+  h.child!.emitStdout(`dsh web: https://example.com/?token=${token}\n`);
+  const s = await done;
+  assert.equal(s.state, 'ready');
+  assert.deepEqual(launchUrls, [`http://127.0.0.1:3081/?token=${token}`]);
+  h.manager.dispose();
+});
+
 test('stdout 日志打码 token（日志零明文），onLaunchUrl 回调仍收原文', async () => {
   const logs: string[] = [];
   const launchUrls: string[] = [];

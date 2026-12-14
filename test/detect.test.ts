@@ -23,6 +23,11 @@ const AUTH_401_BODY = 'dsh web authentication required; reopen the URL printed b
 /** DSH ≥0.2.3 的 device pairing 401 页面（无 cookie 访问 / 时返回，0.3.0-rc.1 实测：不再含 "dsh web"） */
 const PAIRING_401_HTML = '<!doctype html><html><head><title>Connect to this Host</title></head>'
   + '<body><dsh-device-pairing></dsh-device-pairing></body></html>';
+/** DSH 0.3：带 Remote connection 的 Web profile 返回 HTML 登录页，不含字面量 `dsh web` */
+const AUTH_HTML_401_BODY =
+  '<!doctype html><html><head><title>Connect to this Host</title></head><body>' +
+  '<form id="token-form" action="./" method="get"></form><dsh-device-pairing></dsh-device-pairing>' +
+  '<script>(function enterAuthenticationPage(locales, exchangeQr = enterBrowser) {})()</script></body></html>';
 
 test('首页含 __DSH_BOOT__ 标记 → dsh', async () => {
   const { server, port } = await serve((_req, res) => {
@@ -52,6 +57,18 @@ test('401 且 body 为 device pairing 页（<dsh-device-pairing>）→ dsh（DSH
   const { server, port } = await serve((_req, res) => {
     res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
     res.end(PAIRING_401_HTML);
+  });
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000), 'dsh');
+  } finally {
+    server.close();
+  }
+});
+
+test('401 且 body 为当前 DSH 的 HTML 登录页 → dsh（0.3 起不再含 dsh web 字面量）', async () => {
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(AUTH_HTML_401_BODY);
   });
   try {
     assert.equal(await probeService('127.0.0.1', port, 1000), 'dsh');

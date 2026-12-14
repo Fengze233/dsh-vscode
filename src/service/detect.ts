@@ -11,14 +11,14 @@ const DSH_MARKER = '__DSH_BOOT__';
  * `dsh web authentication required; reopen the URL printed by dsh web.`
  * 403 的 fence 拒绝（/api 的 untrusted-host 等）也以 dsh web 名义出现。
  * 用「dsh web」两个词判定，避免把普通站点的 401/403 误认成 DSH。
+ *
+ * DSH 0.3 起，带 Remote connection 的 Web profile 会把未登录首页渲染成 HTML 登录页
+ * （`Connect to this Host`），不再包含字面量 `dsh web`；页面里的
+ * `enterAuthenticationPage` 与 `dsh-device-pairing` 是稳定标记，旧版纯文本 401 仍保留。
  */
-const DSH_AUTH_MARKER = 'dsh web';
-/**
- * DSH ≥0.2.3 的 device pairing 页面特征：无 cookie 访问 `/` 时返回 401 + `<dsh-device-pairing>`
- * 页面（标题 `Connect to this Host`），不再包含旧的 `dsh web` 文本（0.3.0-rc.1 实测）。
- * 旧标记保留用于 ≤0.2.2；两者都认，避免把新版 DSH 误判成「端口被别的程序占用」。
- */
-const DSH_PAIRING_MARKER = '<dsh-device-pairing>';
+// 旧版识别 `dsh web` 文本；0.3 登录页识别 `enterAuthenticationPage` / `dsh-device-pairing`
+// 标记，避免把新版 DSH 误判成「端口被别的程序占用」。
+const DSH_AUTH_MARKERS = ['dsh web', 'enterAuthenticationPage', 'dsh-device-pairing'] as const;
 
 /**
  * 探测 host:port 上运行的服务：
@@ -46,8 +46,7 @@ export async function probeService(
       // 其余错误（404/500 等）一律按“非 DSH”处理，不再消费 body。
       if (res.status === 401 || res.status === 403) {
         const body = await res.text();
-        // 旧版：纯文本 "dsh web authentication required…"；新版（≥0.2.3）：device pairing 页面
-        return body.includes(DSH_AUTH_MARKER) || body.includes(DSH_PAIRING_MARKER) ? 'dsh' : 'foreign';
+        return DSH_AUTH_MARKERS.some((marker) => body.includes(marker)) ? 'dsh' : 'foreign';
       }
       return 'foreign';
     }

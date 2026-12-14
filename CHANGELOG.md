@@ -3,6 +3,20 @@
 ### 新增
 
 - **每轮改动的全文快照（跨重启保留历史 diff）**：此前点击历史卡片能看 diff 需要两个条件——DSH Host 还活着（hunk 来自内存/tmpdir）且磁盘仍是该轮结束时的内容；还原/删除文件或 DSH 重启后只能退回 git 基线，甚至打不开。现在桥接在 summary 首次成功拿到时（回合刚结束）立刻抓齐本轮每个文本文件的 hunk，扩展用「当前磁盘内容 + 反向套用 hunk」还原改前/改后全文，按内容哈希持久化到扩展 `globalStorage` 的 `changes-snapshots/`（`index.json` + `blobs/<sha1>`，去重；30 天 / 200 轮 / 单文件 2MB / 总 64MB 上限）；点击时按点击所在的会话轮次（`data-chat-turn`）定位 `sessionId/seq/index/turn` 坐标，优先读这份全文快照开 diff——之后即使文件被还原、提交、再次修改，或 DSH 重启，每轮历史 diff 都照常显示（与 VS Code Chat 的 checkpoint 快照同理）。扩展保存快照后会回执已存下标（历史回放时桥接再按轮次查询），快路径点击直接带坐标、不再请求 Host 的 `/api/changes.diff`（Host 按需计算 diff，往返通常要几百毫秒）；快照缺失才回退到原来的 hunk/git 链路。
+- **外部启动 DSH 的自动发现**：桥接插件的 Host 侧监听 `webserver/entry-url`，把当前
+  DSH 的登录启动网址写入 `$DSH_HOME/.vscode-launch-url-<port>.json`（权限 `0600`）。
+  扩展复用外部启动的 DSH 时自动读取该文件并完成登录，无需手动粘贴。安装器会按字节
+  比较 Host 侧 `index.js`，已有桥接安装会在下次激活时刷新。
+
+### 修复
+
+- **识别 DSH 0.3 的 HTML 登录页**：未登录探测不再只认旧版 `dsh web` 纯文本响应；
+  当前版本渲染的 `Connect to this Host` 页面（`enterAuthenticationPage` /
+  `dsh-device-pairing`）也能被识别为运行中的 DSH，避免被误判为端口占用而级联换端口。
+- **`--public-url` 启动的登录网址可以自动捕获**：dsh 打印公网/反代地址
+  （如 `https://example.com/?token=…`）时，按进程级 token 改写到扩展实际通信的回环
+  目标后再兑换 cookie；手动粘贴公网启动网址同样支持。环回地址但端口不匹配的残留输出
+  仍会被拒绝。
 
 ### 测试
 

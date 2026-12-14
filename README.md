@@ -303,7 +303,7 @@ Issues and PRs are welcome. Keep PRs small and focused, and read [CONTRIBUTING.m
 - **Shift+drag from the Explorer (upstream VS Code):** since 1.140, Explorer drags no longer deliver `dragenter`/`dragover`/`drop` to a webview ([microsoft/vscode#339278](https://github.com/microsoft/vscode/issues/339278)). Use the system file manager or type `@` in the composer. Tracked in [issue #37](https://github.com/Fengze233/dsh-vscode/issues/37).
 - **No microphone inside the panel:** VS Code's webview iframe does not delegate `microphone`, so DSH's voice input cannot work there. Use `DSH: Open in Browser` for voice.
 - **Image fallback needs a workspace folder:** images are cached under the workspace root; with no folder open the fallback is unavailable.
-- **Externally started DSH (≥ 0.1.2):** the extension cannot read another process's log, so the first sign-in needs one paste of the launch URL (then up to 30 days).
+- **Externally started DSH (≥ 0.1.2):** with the bridge installed in the profile, its host half writes the current login URL to `$DSH_HOME/.vscode-launch-url-<port>.json` (mode 0600) and the extension discovers it automatically. Without the bridge, paste the launch URL once (then up to 30 days); a `--public-url` address is accepted and rewritten to the local target.
 
 ## 🌐 Community
 
