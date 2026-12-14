@@ -1,7 +1,7 @@
 // src/service/manager.ts — 服务管理器：状态机编排探测/启动/等待/停止
 // 纯模块：不依赖 vscode；探测与进程管理均通过依赖注入，便于单测。
 import { findFreePort, PORT_FALLBACK_ATTEMPTS, type ProbeResult } from './detect';
-import { parseLaunchUrlLine, pickLaunchUrl } from './launchUrl';
+import { localizeLaunchUrl, parseLaunchUrlLine } from './launchUrl';
 import type { ChildProcessLike, ProcessRunner } from './process';
 import type { MsgKey } from '../i18n';
 
@@ -358,8 +358,9 @@ export class ServiceManager {
       for (const line of lines) {
         const url = parseLaunchUrlLine(line);
         if (url === null) continue; // 噪音行：忽略
-        // 只认与当前目标端口一致且优先环回地址的候选，排除 LAN 后缀等不可靠条目
-        const picked = pickLaunchUrl([url], this.opts.port);
+        // `--public-url` 时 dsh 打印公网地址；token 可在本地回环兑换，统一改写到本地目标。
+        // 环回但端口不一致的残留输出会被 localizeLaunchUrl 拒绝。
+        const picked = localizeLaunchUrl(url, this.opts.host, this.opts.port);
         if (picked !== null) {
           this.deps.log(`[process] 捕获 DSH 启动网址（host:port=${new URL(picked).host}）`);
           this.deps.onLaunchUrl?.(picked);

@@ -1,7 +1,8 @@
 // test/launchUrl.test.ts — dsh web 启动网址解析的单元测试
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseLaunchUrlLine, tokenFromLaunchUrl, pickLaunchUrl } from '../src/service/launchUrl';
+import { join } from 'node:path';
+import { parseLaunchUrlLine, tokenFromLaunchUrl, pickLaunchUrl, localizeLaunchUrl, readBridgeLaunchUrl } from '../src/service/launchUrl';
 
 test('parseLaunchUrlLine：0.1.2 鉴权行（带 token）→ 返回完整 URL', () => {
   const line = 'dsh web: http://127.0.0.1:3080/?token=ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
@@ -49,4 +50,60 @@ test('pickLaunchUrl：环回优先于 LAN，且端口须匹配', () => {
 
 test('pickLaunchUrl：localhost 也视为环回', () => {
   assert.equal(pickLaunchUrl(['http://192.168.1.5:1/?t=1', 'http://localhost:3080/?t=1'], 3080), 'http://localhost:3080/?t=1');
+});
+
+test('localizeLaunchUrl：--public-url 的公网地址改写到本地回环目标并保留 token', () => {
+  const token = 'ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
+  assert.equal(
+    localizeLaunchUrl(`https://example.com/?token=${token}`, '127.0.0.1', 3080),
+    `http://127.0.0.1:3080/?token=${token}`,
+  );
+  // 带路径前缀的反代地址也应回到本地根路径交换 token
+  assert.equal(
+    localizeLaunchUrl(`https://app.example/ui/?token=${token}`, 'localhost', 4000),
+    `http://localhost:4000/?token=${token}`,
+  );
+});
+
+test('localizeLaunchUrl：环回地址同端口改写为当前目标；不同端口视为残留输出', () => {
+  const token = 'ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
+  assert.equal(
+    localizeLaunchUrl(`http://127.0.0.1:3080/?token=${token}`, '127.0.0.1', 3080),
+    `http://127.0.0.1:3080/?token=${token}`,
+  );
+  assert.equal(localizeLaunchUrl(`http://127.0.0.1:3999/?token=${token}`, '127.0.0.1', 3080), null);
+});
+
+test('localizeLaunchUrl：无 token 时仅放行同端口环回地址，非法 URL/非 http(s) 返回 null', () => {
+  assert.equal(localizeLaunchUrl('http://127.0.0.1:3080/', '127.0.0.1', 3080), 'http://127.0.0.1:3080/');
+  assert.equal(localizeLaunchUrl('http://127.0.0.1:3999/', '127.0.0.1', 3080), null);
+  assert.equal(localizeLaunchUrl('https://evil.example/', '127.0.0.1', 3080), null);
+  assert.equal(localizeLaunchUrl('not a url', '127.0.0.1', 3080), null);
+  assert.equal(localizeLaunchUrl('file:///etc/passwd?token=abc', '127.0.0.1', 3080), null);
+  assert.equal(localizeLaunchUrl('javascript:alert(1)?token=abc', '127.0.0.1', 3080), null);
+});
+
+test('localizeLaunchUrl：IPv6 host 正确加方括号', () => {
+  const token = 'ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
+  assert.equal(
+    localizeLaunchUrl(`https://example.com/?token=${token}`, '::1', 3080),
+    `http://[::1]:3080/?token=${token}`,
+  );
+});
+
+test('readBridgeLaunchUrl：解析端口匹配的合法记录，拒绝不匹配/非法/超大/读取失败', () => {
+  const token = 'ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
+  const dshHome = join('home', 'u', '.dsh');
+  const expectedPath = join(dshHome, '.vscode-launch-url-3080.json');
+  const ok = readBridgeLaunchUrl(dshHome, 3080, (p) => {
+    assert.equal(p, expectedPath);
+    return JSON.stringify({ url: `https://example.com/?token=${token}`, port: 3080 });
+  });
+  assert.equal(ok, `https://example.com/?token=${token}`);
+
+  assert.equal(readBridgeLaunchUrl(dshHome, 3080, () => JSON.stringify({ url: 'http://127.0.0.1:3080/?token=x', port: 3081 })), null);
+  assert.equal(readBridgeLaunchUrl(dshHome, 3080, () => JSON.stringify({ url: 'file:///etc/passwd', port: 3080 })), null);
+  assert.equal(readBridgeLaunchUrl(dshHome, 3080, () => 'not json'), null);
+  assert.equal(readBridgeLaunchUrl(dshHome, 3080, () => `${JSON.stringify({ url: 'http://x/', port: 3080 })}${'x'.repeat(70_000)}`), null);
+  assert.equal(readBridgeLaunchUrl(dshHome, 3080, () => { throw new Error('ENOENT'); }), null);
 });

@@ -1,3 +1,26 @@
+## [Unreleased]
+
+### 修复
+
+- **识别 DSH 0.3 的 HTML 登录页**：未登录探测不再只认旧版 `dsh web` 纯文本响应；
+  当前版本渲染的 `Connect to this Host` 页面（`enterAuthenticationPage` /
+  `dsh-device-pairing`）也能被识别为运行中的 DSH，避免被误判为端口占用而级联换端口。
+- **`--public-url` 启动的登录网址可以自动捕获**：dsh 打印公网/反代地址
+  （如 `https://example.com/?token=…`）时，按进程级 token 改写到扩展实际通信的回环
+  目标后再兑换 cookie；手动粘贴公网启动网址同样支持。环回地址但端口不匹配的残留输出
+  仍会被拒绝。
+
+### 新增
+
+- **外部启动 DSH 的自动发现**：桥接插件的 Host 侧监听 `webserver/entry-url`，把当前
+  DSH 的登录启动网址写入 `$DSH_HOME/.vscode-launch-url-<port>.json`（权限 `0600`）。
+  扩展复用外部启动的 DSH 时自动读取该文件并完成登录，无需手动粘贴。安装器会按字节
+  比较 Host 侧 `index.js`，已有桥接安装会在下次激活时刷新。
+
+### 测试
+
+测试用例共 422 个。
+
 ## [0.5.2] - 2026-12-13
 
 ### 新增

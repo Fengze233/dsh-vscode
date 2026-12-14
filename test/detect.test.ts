@@ -20,6 +20,11 @@ const DSH_HTML = '<!doctype html><html><head><script>window.__DSH_BOOT__ = {}</s
 const OTHER_HTML = '<!doctype html><html><head><title>Nginx</title></head><body>hi</body></html>';
 /** DSH ≥0.1.2 的鉴权 401 响应体（无 cookie 访问任何路径时返回，已对真实 dsh 0.1.2-rc.1 实测） */
 const AUTH_401_BODY = 'dsh web authentication required; reopen the URL printed by dsh web.\n';
+/** DSH 0.3：带 Remote connection 的 Web profile 返回 HTML 登录页，不含字面量 `dsh web` */
+const AUTH_HTML_401_BODY =
+  '<!doctype html><html><head><title>Connect to this Host</title></head><body>' +
+  '<form id="token-form" action="./" method="get"></form><dsh-device-pairing></dsh-device-pairing>' +
+  '<script>(function enterAuthenticationPage(locales, exchangeQr = enterBrowser) {})()</script></body></html>';
 
 test('首页含 __DSH_BOOT__ 标记 → dsh', async () => {
   const { server, port } = await serve((_req, res) => {
@@ -37,6 +42,18 @@ test('401 且 body 为 DSH 鉴权提示 → dsh（DSH ≥0.1.2 带鉴权：服�
   const { server, port } = await serve((_req, res) => {
     res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
     res.end(AUTH_401_BODY);
+  });
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000), 'dsh');
+  } finally {
+    server.close();
+  }
+});
+
+test('401 且 body 为当前 DSH 的 HTML 登录页 → dsh（0.3 起不再含 dsh web 字面量）', async () => {
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(AUTH_HTML_401_BODY);
   });
   try {
     assert.equal(await probeService('127.0.0.1', port, 1000), 'dsh');

@@ -42,7 +42,12 @@ const NPM_GLOBAL = process.platform === 'win32'
 // 同时让 exists(dest) 为真；真实递归复制由生产侧的 createNodeFs（fs.cpSync recursive）负责，此处不模拟。
 // copyPkgVersion 指定时，复制产物带该版本号（模拟真实复制「随附版本的包」），
 // 供「版本不一致强制重装」用例断言刷新结果。
-function makeMemFs(init: Record<string, string> = {}, copyPkgVersion?: string, copyClientContent?: string): InstallerFs {
+function makeMemFs(
+  init: Record<string, string> = {},
+  copyPkgVersion?: string,
+  copyClientContent?: string,
+  copyHostIndexContent?: string,
+): InstallerFs {
   const files = new Map(Object.entries(init));
   const dirs = new Set<string>();
   return {
@@ -57,6 +62,9 @@ function makeMemFs(init: Record<string, string> = {}, copyPkgVersion?: string, c
         : `{"name":"dsh-vscode-bridge","copied":"${src}"}`);
       if (copyClientContent !== undefined) {
         files.set(join(dest, 'lib', 'client.js'), copyClientContent);
+      }
+      if (copyHostIndexContent !== undefined) {
+        files.set(join(dest, 'lib', 'index.js'), copyHostIndexContent);
       }
     },
     // 目录前缀判断要兼容两种分隔符：Windows 上生产代码用 join 拼出反斜杠路径
@@ -165,6 +173,28 @@ test('同版本且 client.js 内容一致：跳过重装（幂等）', () => {
   assert.equal(r2.status, 'ok');
   for (const t of bridgeTargetDirs(profile)) {
     assert.equal(fs.readFile(join(t, 'lib', 'client.js')), 'SAME', '内容一致不应重装');
+  }
+});
+
+test('同版本 client.js 一致但 host index.js 内容不同：强制重装刷新（自动发现依赖 host 半更新）', () => {
+  const profile = WEB_PROFILE;
+  const patchPath = join(profile, 'cordis.patch.yml');
+  const source = EXT_SRC;
+  const fs = makeMemFs({
+    [patchPath]: '[]\n',
+    [join(source, 'package.json')]: '{"name":"dsh-vscode-bridge","version":"0.5.2"}',
+    [join(source, 'lib', 'client.js')]: 'SAME-CLIENT',
+    [join(source, 'lib', 'index.js')]: 'NEW-HOST-INDEX',
+  }, '0.5.2', 'SAME-CLIENT', 'NEW-HOST-INDEX');
+  fs.mkdir(profile);
+  const opts = { dshHome: DSH_HOME, bridgeSourceDir: source, fs };
+  assert.equal(installBridge(opts).status, 'ok');
+  for (const t of bridgeTargetDirs(profile)) {
+    fs.writeFile(join(t, 'lib', 'index.js'), 'OLD-HOST-INDEX');
+  }
+  assert.equal(installBridge(opts).status, 'ok');
+  for (const t of bridgeTargetDirs(profile)) {
+    assert.equal(fs.readFile(join(t, 'lib', 'index.js')), 'NEW-HOST-INDEX', '同版本旧 host 半应被重装刷新');
   }
 });
 

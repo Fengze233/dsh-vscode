@@ -5,35 +5,35 @@
 // @deepseek-ai/dsh/node_modules 内部，顶层解析不到——index.js 里任何外部 import
 // （如 import { Service } from "@deepseek-ai/cordis"）都会在该场景抛
 // ERR_MODULE_NOT_FOUND 使整个插件树加载失败。
-// 因此 index.js 必须是「零 import 单文件 + cordis 函数式插件」，
+// 因此 index.js 不得 import 任何外部包（Node 内置 node:* 模块除外），
+// 且保持 cordis 函数式插件，
 // 本测试锁死这一约束，防止未来无意中加回外部依赖。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+// @ts-expect-error host 侧桥接是零依赖 JS 插件，没有类型声明文件
+import plugin from '../../bridge-client/lib/index.js';
 
 /** 读取 bridge-client/lib/index.js 源码 */
 function readIndexSource(): string {
   return readFileSync(join(process.cwd(), 'bridge-client', 'lib', 'index.js'), 'utf8');
 }
 
-test('index.js 零外部依赖：不含任何 import/require/re-export', () => {
+test('index.js 零外部依赖：只允许 node:* 内置 import，不含 require/动态 import/外部 re-export', () => {
   const code = readIndexSource();
   // 移除注释后再做文本检测（注释里的「不得 import」说明文字不算依赖）
   const noComments = code.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
-  const realLines = noComments
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l !== '');
-  const hasImport = realLines.some((l) => l.startsWith('import '));
   const hasDynamicImport = noComments.includes('import(');
   const hasRequire = noComments.includes('require(');
-  // re-export（export ... from "pkg"）同样会引入外部依赖，且不含 import/require 关键字，须单独检测
-  const hasReExport = /from\s+["']/.test(noComments);
-  assert.equal(hasImport, false, '不得出现静态 import 语句（外部依赖会让 VS Code 场景插件树加载失败）');
   assert.equal(hasDynamicImport, false, '不得出现动态 import()');
   assert.equal(hasRequire, false, '不得出现 require()');
-  assert.equal(hasReExport, false, '不得出现 export ... from 形式的 re-export（同样引入外部依赖）');
+  const staticImports = [...noComments.matchAll(/^\s*import\s+.+?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+  const externalImports = staticImports.filter((s) => !s.startsWith('node:'));
+  assert.deepEqual(externalImports, [], '不得 import 外部包（会让 VS Code 场景插件树加载失败）');
+  const reExports = [...noComments.matchAll(/^\s*export\s+.+?\s+from\s+["']([^"']+)["']/gm)].map((m) => m[1]);
+  assert.deepEqual(reExports.filter((s) => !s.startsWith('node:')), [], '不得 re-export 外部包');
 });
 
 test('index.js 为 cordis 函数式插件且插件名与包名一致', () => {
@@ -46,4 +46,40 @@ test('index.js 为 cordis 函数式插件且插件名与包名一致', () => {
   // 移除注释后，运行代码不得引用 @deepseek-ai/cordis 包
   const codeWithoutComments = code.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
   assert.ok(!codeWithoutComments.includes('@deepseek-ai/cordis'), '运行代码不得引用 @deepseek-ai/cordis');
+});
+
+test('index.js host 插件：entry-url 事件把 dsh web 启动网址写入按端口区分的 0600 文件', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-bridge-discovery-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = dir;
+  try {
+    let listener: ((baseUrl: string, entries: Array<{ label: string; url: string }>) => void) | undefined;
+    const webCtx = {
+      webServer: { port: 3080, host: '127.0.0.1' },
+      on: (event: string, cb: typeof listener): void => {
+        if (event === 'webserver/entry-url') listener = cb;
+      },
+    };
+    plugin({
+      inject: (deps: string[], fn: (ctx: typeof webCtx) => void): void => {
+        assert.deepEqual(deps, ['webServer']);
+        fn(webCtx);
+      },
+    } as never);
+    assert.ok(listener, '应注册 webserver/entry-url 监听');
+    const entries: Array<{ label: string; url: string }> = [];
+    listener!('http://127.0.0.1:3080/', entries);
+    // 监听顺序可能早于 auth-token：同一轮事件派发中后追加的条目也要能被微任务读到
+    entries.push({ label: 'other', url: 'http://unused' });
+    entries.push({ label: 'dsh web', url: 'https://example.com/?token=TESTTOKEN' });
+    await Promise.resolve();
+    const file = join(dir, '.vscode-launch-url-3080.json');
+    const record = JSON.parse(readFileSync(file, 'utf8'));
+    assert.deepEqual(record, { url: 'https://example.com/?token=TESTTOKEN', port: 3080 });
+    if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600, '启动网址文件必须是 0600');
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
