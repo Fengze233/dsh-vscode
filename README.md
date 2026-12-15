@@ -136,6 +136,7 @@ Everything the extension adds on top of the DSH web UI:
 - **DSH Desktop 0.3 version detection** — the environment header now reads the DSH version from the `app.asar` package manifest when Desktop no longer ships a loose `package.json`, instead of showing “unknown”.
 - **More reliable startup and timeout handling** — an already-timed-out startup now releases its child process before a retry, concurrent panel requests share one first start, and startup probes recognize both the device-pairing marker and `--public-url` redirects without changing the configured host/port.
 - **Clearer external-service docs** — documented how to attach to an external DSH instance when auto-start is disabled, and aligned the login-page troubleshooting steps with the new probe behavior.
+- **Correct target for “Add to Chat”** — with the sidebar panel open, adding a file, folder, or editor selection now inserts into the visible DSH panel you interacted with most recently instead of opening an extra page-style DSH panel. Hidden tabs are ignored.
 
 ## 🕹 Commands
 
