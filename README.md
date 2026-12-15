@@ -129,14 +129,13 @@ Everything the extension adds on top of the DSH web UI:
 
 *59-second demo (Chinese): [BV1p8bD6dE18](https://www.bilibili.com/video/BV1p8bD6dE18)*
 
-## 🆕 What's new in 0.5.2
+## 🆕 What's new in 0.5.4
 
-- **Turn snapshots are saved for history** — each turn's changed files are snapshotted (full before/after text, content-addressed) when the turn ends; clicking a historical changed file opens the diff from those snapshots, so reverting, deleting, committing, or restarting DSH no longer loses the historical diff.
-- **Add selection to DSH** — select code in the editor and use **Add Selection to DSH**; the panel gets `@path: 10~20`. The line numbers are a hint; the `@` part stays a normal file reference, so clicking it opens the file.
-- **Edited-file cards open a real diff** — click the *Edited N files* card header (single file) or one of its file rows to open a VS Code diff. It prefers DSH's own turn snapshot (faithful to the card's +N/-M even after the change was committed), falling back to git `HEAD`; multi-file card headers keep opening DSH's own review. The cards also stay in history after DSH restarts.
-- **Tool-row file links open the editor** — file links in chat and trajectory tool rows now open VS Code instead of DSH's preview; `write` / `edit` / `apply_patch` rows open the same diff, read-only tools open the file.
-- **`mailto:` no longer blanks the panel** — e-mail and other external-protocol links are handed to `vscode.env.openExternal`; unknown protocols are blocked instead of navigating the webview.
-- **Stricter loopback proxy** — the local proxy requires a same-authority `Host` (and a matching `Origin` when present), so random web pages can no longer drive DSH sessions.
+- **Connect to an external instance** — with `dsh.autoStart` off, the failed/stopped panel now offers **Connect to External Instance** (also `DSH: Connect to External Instance`): enter `host:port` or a launch URL and the extension switches to that running DSH without starting a child process. Switching away from an extension-started service stops the old child first.
+- **Automatic login-record cleanup** — on activation (and via `DSH: Clean Up Login Records`) the extension checks the DSH Desktop `Network/Cookies` database and removes stale loopback `dsh-auth-*` cookies once they exceed the threshold, backing up the database first. Other cookies and DSH credentials are left untouched. Cleanup requires a VS Code runtime with `node:sqlite`; otherwise it is skipped safely.
+- **DSH Desktop 0.3 version detection** — the environment header now reads the DSH version from the `app.asar` package manifest when Desktop no longer ships a loose `package.json`, instead of showing “unknown”.
+- **More reliable startup and timeout handling** — an already-timed-out startup now releases its child process before a retry, concurrent panel requests share one first start, and startup probes recognize both the device-pairing marker and `--public-url` redirects without changing the configured host/port.
+- **Clearer external-service docs** — documented how to attach to an external DSH instance when auto-start is disabled, and aligned the login-page troubleshooting steps with the new probe behavior.
 
 ## 🕹 Commands
 
@@ -154,6 +153,8 @@ Everything the extension adds on top of the DSH web UI:
 | `DSH: Open in Browser` | Open the DSH page in your system browser |
 | `DSH: Restart Service` | Restart the extension-managed service |
 | `DSH: Stop Service` | Stop the extension-started service |
+| `DSH: Connect to External Instance` | Connect to a running external DSH instance (also offered on the error page when `dsh.autoStart` is off) |
+| `DSH: Clean Up Login Records` | Remove stale local `dsh-auth-*` cookies from the DSH Desktop profile (backs up the database first) |
 | `DSH: Copy URL` | Copy the DSH page URL |
 | `DSH: Show Logs` | Open the DSH output channel |
 | `DSH: Copy Logs` | Copy the full log (environment + service) for bug reports |
@@ -219,7 +220,7 @@ Open DevTools inside the DSH panel; the console shows `[dsh-vscode-bridge] hands
 | `dsh.desktopCommandPath` | empty | Absolute path to the Desktop command; empty auto-detects (PATH is also checked) |
 | `dsh.host` | `127.0.0.1` | Service address (loopback only) |
 | `dsh.port` | `3080` | Desired port for probing and startup |
-| `dsh.autoStart` | `true` | Start the service when it is not running |
+| `dsh.autoStart` | `true` | Start the service when it is not running; when off, use `DSH: Connect to External Instance` to attach to an existing service |
 | `dsh.stopOnExit` | `true` | Stop the extension-started service when the last window closes |
 | `dsh.extraArgs` | `[]` | Extra arguments appended to `dsh web` |
 | `dsh.executablePath` | empty | Absolute path to the `dsh` executable (`dsh.cmd` on Windows) |
@@ -286,7 +287,7 @@ Requirements: Node.js ≥ 22, VS Code ≥ 1.91.
 
 ```bash
 npm install
-npm run test          # 457 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
+npm run test          # 475 unit/integration tests (including real dsh web flows: service lifecycle, auth session)
 npm run compile       # builds out/extension.js
 npm run watch         # watch build
 npm run typecheck     # type check

@@ -37,6 +37,8 @@ export interface PanelProviderUiOpts {
   onPairingRequest?: () => void;
   /** 取消设备配对请求 */
   onPairingCancel?: () => void;
+  /** 自动启动开关 getter（issue #61：autoStart=false 时占位页显示「连接外部实例」按钮） */
+  autoStart?: () => boolean;
   /** 面板缩放 getter（dsh.panel.zoomLevel，issue #8；缺省 1 = 不缩放） */
   zoomLevel?: () => number;
   /** 是否渲染「面板内无法使用麦克风」提示（false = 用户已永久关闭） */
@@ -309,6 +311,10 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         break;
       case 'restart':
         void this.manager.restart();
+        break;
+      case 'connectExternal':
+        // 连接外部实例：交给扩展入口完成地址输入、校验与会话重置
+        void vscode.commands.executeCommand('dsh.connectExternal');
         break;
       case 'stop':
         this.wasConnected = false;
@@ -614,10 +620,15 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'failed':
-          html = errorPage(t, ctx, s.error ? t(s.error, s.errorVars) : t('err.loadFailed'));
+          html = errorPage(
+            t, ctx, s.error ? t(s.error, s.errorVars) : t('err.loadFailed'),
+            { connectExternal: this.ui.autoStart?.() === false },
+          );
           break;
         case 'idle':
-          html = this.wasConnected ? disconnectedPage(t, ctx) : stoppedPage(t, ctx);
+          html = this.wasConnected
+            ? disconnectedPage(t, ctx, { connectExternal: this.ui.autoStart?.() === false })
+            : stoppedPage(t, ctx, { connectExternal: this.ui.autoStart?.() === false });
           break;
         case 'detecting':
           html = loadingPage(t, ctx, 'panel.detecting');

@@ -8,8 +8,10 @@ import { readConfig, buildChildEnv, type DshConfig } from './config';
 import { probeServiceDetail } from './service/detect';
 import { createProcessRunner, findInPath, findInPathPosix, resolveDshPackageJsonPath } from './service/process';
 import { desktopRootFromShim } from './service/launcher';
+import { readDesktopDshVersion } from './service/desktopVersion';
 import { ServiceManager, type ManagerOptions } from './service/manager';
-import { localizeLaunchUrl, readBridgeLaunchUrl } from './service/launchUrl';
+import { localizeLaunchUrl, parseExternalTarget, readBridgeLaunchUrl } from './service/launchUrl';
+import { cleanupDesktopLoginCookies } from './service/loginRecords';
 import { DshPanelProvider } from './panel/provider';
 import { DiffViewer } from './panel/diff-view';
 import { ChangesSummaryCache } from './bridge/changes-cache';
@@ -172,17 +174,9 @@ function describeDshExecutable(config: DshConfig): { path: string | null; versio
     // 不读这一处，环境信息头永远显示「dsh 版本: 未知」，问题报告少一关键信息。
     const desktopRoot = desktopRootFromShim(shim);
     if (desktopRoot !== null) {
-      for (const rel of [
-        join('resources', 'runtime', 'cli', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'),
-        join('resources', 'runtime', 'cli', 'package.json'),
-      ]) {
-        try {
-          const version = JSON.parse(readFileSync(join(desktopRoot, rel), 'utf8')).version;
-          if (typeof version === 'string' && version !== '') return { path: shim, version };
-        } catch {
-          /* 该候选不存在：试下一个 */
-        }
-      }
+      // Desktop 0.3 的 CLI 可能打包在 app.asar 内，磁盘上的 cli 清单无法定位时继续读 asar
+      const version = readDesktopDshVersion(desktopRoot);
+      if (version !== null) return { path: shim, version };
     }
   }
   // 未定位到包（或读取失败）：保留可执行文件路径/命令名，版本标记未知
@@ -727,6 +721,46 @@ export function activate(context: vscode.ExtensionContext): void {
     schedulePoll(req.pollIntervalMs);
   }
 
+  /**
+   * 连接用户自行管理的外部 DSH 实例（issue #61）。
+   * 只探测目标地址、复用其服务与登录会话，不启动也不停止外部进程。
+   */
+  async function connectExternalCmd(): Promise<void> {
+    const m = manager;
+    if (m === null) return;
+    const current = m.getTarget();
+    const input = await vscode.window.showInputBox({
+      title: t('msg.connectExternalTitle'),
+      prompt: t('msg.connectExternalPrompt'),
+      placeHolder: t('msg.connectExternalPlaceholder'),
+      value: `http://${current.host}:${current.port}/`,
+      validateInput: (value) => parseExternalTarget(value) === null ? t('msg.connectExternalBadUrl') : undefined,
+    });
+    if (input === undefined) return; // 用户取消
+    const target = parseExternalTarget(input);
+    if (target === null) {
+      void vscode.window.showErrorMessage(t('msg.connectExternalBadUrl'));
+      return;
+    }
+    // 切换目标前清掉旧目标的启动网址与配对状态，避免把旧 token 用到新实例上
+    latestLaunchUrl = target.launchUrl;
+    authSessionState = 'pending';
+    authPairingSupported = false;
+    stopPairingState();
+    const snapshot = await m.connectExternal(target.host, target.port);
+    if (snapshot.state !== 'ready') {
+      const reason = snapshot.error ? t(snapshot.error, snapshot.errorVars) : t('err.loadFailed');
+      appendLog(t('log.connectExternalFailed', { authority: `${target.host}:${target.port}`, reason }));
+      void vscode.window.showErrorMessage(t('msg.connectExternalFailed', { reason }));
+      refreshPanels();
+      return;
+    }
+    appendLog(t('log.connectExternalOk', { authority: `${target.host}:${target.port}` }));
+    void vscode.window.showInformationMessage(t('msg.connectExternalOk', { authority: `${target.host}:${target.port}` }));
+    refreshPanels();
+    void runAuthOnce();
+  }
+
   // 会话「本轮改动」卡片：VS Code 原生 diff（基线 git HEAD；非 git 工作区回退打开文件）
   const diffViewer = new DiffViewer();
   context.subscriptions.push(diffViewer);
@@ -742,6 +776,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean): PanelProviderUiOpts => ({
     authState: () => authSessionState,
+    // 自动启动关闭时，失败/空闲页面提供「连接外部实例」入口（issue #61）
+    autoStart: () => readConfig().config.autoStart,
     // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
     openDiff: (args) => diffViewer.openDiff(args),
     // 「本轮改动」清单缓存（重启 DSH 后回放，卡片历史保留）
@@ -1101,6 +1137,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('dsh.bridge.retry', () => void retryBridge()),
     vscode.commands.registerCommand('dsh.bridge.uninstall', () => void uninstallBridgeCmd()),
     vscode.commands.registerCommand('dsh.cleanupImageCache', () => void cleanupImageCacheCmd()),
+    vscode.commands.registerCommand('dsh.connectExternal', () => void connectExternalCmd()),
+    vscode.commands.registerCommand('dsh.cleanupLoginRecords', () => void runLoginCookieCleanup(true, true)),
     vscode.workspace.onDidChangeConfiguration((e) => {
       // 目标变化判定见 shouldResetHandshake 的注释（纯函数，单独单测）
       const changed = {
@@ -1139,6 +1177,8 @@ export function activate(context: vscode.ExtensionContext): void {
     const roots = vscode.workspace.workspaceFolders?.map((f) => f.uri.fsPath) ?? [];
     void cleanupStaleImageCaches((d) => nodeFs.readdir(d), async (p: string) => { await nodeFs.unlink(p); }, roots).catch(() => {});
   }
+  // 启动时顺带清理 DSH Desktop 堆积的本地认证 Cookie（超过阈值才动手，失败静默；issue #64）
+  void runLoginCookieCleanup(false, false).catch(() => {});
 }
 
 /** 打开面板：聚焦视图（VS Code 自动打开视图所在的侧边栏，左/右皆可） */
@@ -1224,6 +1264,46 @@ async function cleanupImageCacheCmd(): Promise<void> {
     removed = 0;
   }
   void vscode.window.showInformationMessage(t('msg.imageCacheCleaned', { count: removed }));
+}
+
+/**
+ * 清理 DSH Desktop 本地认证 Cookie 堆积（issue #64）。
+ * 自动模式只在超过阈值时清理；手动命令 force=true 忽略阈值。
+ */
+async function runLoginCookieCleanup(force: boolean, notify: boolean): Promise<void> {
+  let results: Awaited<ReturnType<typeof cleanupDesktopLoginCookies>>;
+  try {
+    results = await cleanupDesktopLoginCookies({ force });
+  } catch (err) {
+    appendLog(t('log.loginCookiesSkipped', { db: '-', reason: String(err) }));
+    if (notify) void vscode.window.showWarningMessage(t('msg.loginCookiesSkipped', { reason: String(err) }));
+    return;
+  }
+  let total = 0;
+  let removed = 0;
+  const skipped: string[] = [];
+  for (const r of results) {
+    total += r.total;
+    removed += r.removed;
+    if (r.skipped !== undefined) {
+      skipped.push(r.skipped);
+      // 自动模式下旧版 VS Code 宿主没有 node:sqlite 是预期情况，不反复写日志；
+      // 手动命令则把跳过原因明确告知，便于用户排查。
+      if (force) appendLog(t('log.loginCookiesSkipped', { db: r.dbPath, reason: r.skipped }));
+    } else if (r.removed > 0) {
+      appendLog(t('log.loginCookiesCleaned', {
+        removed: r.removed, total: r.total, backup: r.backupPath ?? '-',
+      }));
+    }
+  }
+  if (!notify) return;
+  if (removed > 0) {
+    void vscode.window.showInformationMessage(t('msg.loginCookiesCleaned', { removed, total }));
+  } else if (skipped.length > 0) {
+    void vscode.window.showWarningMessage(t('msg.loginCookiesSkipped', { reason: skipped[0] }));
+  } else {
+    void vscode.window.showInformationMessage(t('msg.loginCookiesNone'));
+  }
 }
 
 /** 配置变更：profile/host/port 变化时自动重启自启服务，退出策略实时生效 */

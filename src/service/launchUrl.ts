@@ -12,6 +12,39 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+
+/** 外部实例地址解析结果 */
+export interface ExternalTarget {
+  host: string;
+  port: number;
+  /** 输入里带 token 时保留完整启动网址；裸地址时为 null */
+  launchUrl: string | null;
+}
+
+/**
+ * 解析用户输入的外部 DSH 实例地址（issue #61）。
+ * 接受 `http://host:port/...`、`host:port`；端口缺省时按 http/https 默认端口。
+ */
+export function parseExternalTarget(rawInput: string): ExternalTarget | null {
+  const trimmed = rawInput.trim();
+  if (trimmed === '') return null;
+  // 用户误贴 file:// 等其它协议时不能直接补 http:// 前缀（会被解析成 host=file）。
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) return null;
+  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.hostname === '') return null;
+  const port = url.port === '' ? (url.protocol === 'https:' ? 443 : 80) : Number(url.port);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  const hasToken = url.searchParams.get('token') !== null && url.searchParams.get('token') !== '';
+  return { host: url.hostname, port, launchUrl: hasToken ? url.href : null };
+}
+
 /** 环回主机名集合（优先选它作为兑换目标；局域网候选 host 在本地不可达场景不可靠） */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 

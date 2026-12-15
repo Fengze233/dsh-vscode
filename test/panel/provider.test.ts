@@ -66,6 +66,32 @@ test('未打开面板时 refreshContextBar 安全返回(不抛异常)', () => {
   provider.refreshContextBar(); // 无 view：内部判空直接返回
 });
 
+test('issue #61：autoStart 关闭的失败页渲染连接按钮，点击后调用 dsh.connectExternal', async (t) => {
+  initI18n('en');
+  const manager = {
+    ...fakeManager(),
+    getSnapshot: () => ({ state: 'failed', url: null, error: 'err.notRunning', errorVars: null, owned: false }),
+  };
+  let called = false;
+  t.mock.method(vscodeStub.commands, 'executeCommand', async (...args: unknown[]) => {
+    if (args[0] === 'dsh.connectExternal') called = true;
+    return undefined;
+  });
+  const provider = new DshPanelProvider(
+    manager as never,
+    undefined, undefined,
+    () => '/proj', () => true, () => false,
+    async (u) => u, () => true,
+    { autoStart: () => false },
+  );
+  const view = fakeView();
+  provider.resolveWebviewView(view as never);
+  assert.ok(view.webview.html.includes('data-action="connectExternal"'));
+  view.fire({ type: 'connectExternal' });
+  await Promise.resolve();
+  assert.equal(called, true);
+});
+
 // 文案回归：点击「停止服务」后 manager 进入 stopping，面板不能仍显示「正在启动」。
 test('stopping 状态的面板显示「正在停止」而不是「正在启动」', () => {
   initI18n('en');

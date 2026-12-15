@@ -133,14 +133,13 @@ npm run package        # 产出 dsh-vscode.vsix
 
 *Bilibili 59 秒演示：[BV1p8bD6dE18](https://www.bilibili.com/video/BV1p8bD6dE18)*
 
-## 🆕 0.5.2 新特性
+## 🆕 0.5.4 新特性
 
-- **每轮改动的全文快照（跨重启保留历史 diff）**——回合结束时把本轮改动文件的改前/改后全文按内容哈希存进扩展存储；点击历史卡片时直接用当时的快照开 diff，还原、删除、提交或重启 DSH 都不再丢失历史 diff。
-- **将所选内容添加到 DSH**——编辑器里选中代码后右键「将所选内容添加到 DSH 中」，输入框得到 `@路径: 10~20`。行号只是提示，`@` 部分仍是普通文件引用，点击可打开文件。
-- **「本轮改动」卡片打开真正的 diff**——点单文件卡片头或卡内某一行文件，用 VS Code diff 打开；优先用 DSH 的 turn 快照（忠实反映卡片里的 +N/-M，改动已提交也看得到），取不到再对照 git `HEAD`。多文件卡头仍打开 DSH 自带的整轮 review；DSH 重启后卡片仍在历史里保留。
-- **工具行文件链接在 VS Code 打开**——聊天/轨迹工具记录里的文件名不再走 DSH 预览，直接打开编辑器；`write` / `edit` / `apply_patch` 行打开同一套 diff，只读工具直接打开文件。
-- **`mailto:` 不再让面板空白**——邮件等外部协议交给 `vscode.env.openExternal`；未知协议一律拦截，不再让 webview 自己导航。
-- **更严格的本地代理**——入站请求的 `Host` 必须是代理自身回环地址（带 `Origin` 时还需同源），随机网页无法再驱动 DSH 会话。
+- **连接外部实例**——关闭 `dsh.autoStart` 后，失败/停止占位页提供「连接外部实例」按钮（也可运行 `DSH: 连接外部实例`）：输入 `host:port` 或启动网址，插件切换到该运行中的 DSH，不启动子进程；从插件自启服务切换时会先停掉旧子进程。
+- **自动清理登录记录**——激活时（以及运行 `DSH: 清理登录记录`）检查 DSH Desktop 的 `Network/Cookies` 数据库，超过阈值时备份数据库并删除过期的环回 `dsh-auth-*` Cookie；其他 Cookie 与 DSH 凭据不会被改动。需要 VS Code 运行时内置 `node:sqlite`，不支持时安全跳过。
+- **识别 DSH Desktop 0.3 版本**——Desktop 不再提供散落的 `package.json` 时，环境信息头改为从 `app.asar` 内的包清单读取 DSH 版本，不再显示「未知」。
+- **更可靠的启动与超时处理**——启动超时后先释放子进程再允许重试，双面板并发启动共享同一个首启过程；探测同时识别设备配对标记与 `--public-url` 跳转，不改变用户配置的 host/port。
+- **外部服务文档说明**——补充关闭自动启动后如何连接外部 DSH 实例，并同步登录页排查步骤与新的探测行为。
 
 ## 🕹 命令
 
@@ -158,6 +157,8 @@ npm run package        # 产出 dsh-vscode.vsix
 | `DSH: 在浏览器中打开` | 在系统浏览器打开 DSH 页面 |
 | `DSH: 重启服务` | 重启插件管理的服务 |
 | `DSH: 停止服务` | 停止插件启动的服务 |
+| `DSH: 连接外部实例` | 连接运行中的外部 DSH 实例（关闭 `dsh.autoStart` 时失败页也会提供入口） |
+| `DSH: 清理登录记录` | 删除 DSH Desktop profile 中过期的本地 `dsh-auth-*` Cookie（清理前先备份数据库） |
 | `DSH: 复制网址` | 复制 DSH 页面地址 |
 | `DSH: 查看日志` | 打开 DSH 日志输出通道 |
 | `DSH: 复制日志` | 复制完整日志（环境信息 + 服务日志），用于问题报告 |
@@ -223,7 +224,7 @@ DSH ≥ 0.1.2 需要浏览器会话。插件启动的服务会自动登录；在
 | `dsh.desktopCommandPath` | 空 | Desktop 命令的绝对路径；空则自动探测（也会查 PATH） |
 | `dsh.host` | `127.0.0.1` | 服务地址（仅回环） |
 | `dsh.port` | `3080` | 期望端口（探测与启动共用） |
-| `dsh.autoStart` | `true` | 服务未运行时自动启动 |
+| `dsh.autoStart` | `true` | 服务未运行时自动启动；关闭后可用 `DSH: 连接外部实例` 连接到已有服务 |
 | `dsh.stopOnExit` | `true` | 关闭最后一个窗口时停止插件启动的服务 |
 | `dsh.extraArgs` | `[]` | 追加给 `dsh web` 的额外参数 |
 | `dsh.executablePath` | 空 | `dsh` 可执行文件绝对路径（Windows 为 `dsh.cmd`） |
@@ -290,7 +291,7 @@ dsh web: http://127.0.0.1:3080/?token=<one-time token>
 
 ```bash
 npm install
-npm run test          # 457 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
+npm run test          # 475 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
 npm run compile       # 构建 out/extension.js
 npm run watch         # 监听构建
 npm run typecheck     # 类型检查

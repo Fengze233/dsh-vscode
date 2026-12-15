@@ -40,6 +40,17 @@ test('disconnectedPage 与 stoppedPage 都包含重连按钮', () => {
   assert.ok(s.includes('data-action="reconnect"'));
 });
 
+test('issue #61：connectExternal 按钮只在显式开启时渲染到失败/停止占位页', () => {
+  initI18n('en');
+  const off = errorPage(t, ctx(), 'boom');
+  assert.ok(!off.includes('data-action="connectExternal"'));
+  const on = errorPage(t, ctx(), 'boom', { connectExternal: true });
+  assert.ok(on.includes('data-action="connectExternal"'));
+  assert.ok(on.includes(t('panel.connectExternal')));
+  assert.ok(disconnectedPage(t, ctx(), { connectExternal: true }).includes('data-action="connectExternal"'));
+  assert.ok(stoppedPage(t, ctx(), { connectExternal: true }).includes('data-action="connectExternal"'));
+});
+
 test('readyPage 包含目标地址 iframe 且无 sandbox 属性', () => {
   const html = readyPage('http://127.0.0.1:3080/', ctx());
   assert.ok(html.includes('id="dsh-frame"'));

@@ -41,6 +41,8 @@ export interface BridgeSnapshotRef {
 /** 面板内按钮发回扩展的消息类型（含桥接跳转与握手回执三类） */
 export type PanelMessage =
   | { type: 'retry' }
+  /** 手动连接外部 DSH 实例（issue #61：autoStart=false 时在占位页直接提供入口） */
+  | { type: 'connectExternal' }
   | { type: 'authRequestPairing' }
   | { type: 'authCancelPairing' }
   | { type: 'reconnect' }
@@ -482,27 +484,39 @@ export function loadingPage(t: T, ctx: PageCtx, messageKey: MsgKey = 'panel.load
   return shell(ctx, message, '', `<div class="center"><div class="spinner"></div><p>${message}</p></div>`);
 }
 
-/** 启动失败占位页：原因 + 重试 + 查看日志 */
-export function errorPage(t: T, ctx: PageCtx, message: string): string {
+/** 占位页可选按钮：autoStart=false 时提供「连接外部实例」入口 */
+export interface PageActionOpts {
+  connectExternal?: boolean;
+}
+
+/** 需要时渲染「连接外部实例」按钮（复用 BUTTON_SCRIPT 的 data-action 转发） */
+function connectExternalButton(t: T, opts?: PageActionOpts): string {
+  return opts?.connectExternal === true
+    ? `<button data-action="connectExternal">${t('panel.connectExternal')}</button>`
+    : '';
+}
+
+/** 启动失败占位页：原因 + 重试 + 查看日志（可选连接外部实例） */
+export function errorPage(t: T, ctx: PageCtx, message: string, opts?: PageActionOpts): string {
   return shell(
     ctx,
     t('panel.errorTitle'),
     '',
     `<div class="center"><p>${t('panel.errorTitle')}</p><p>${escapeHtml(message)}</p>
 <button data-action="retry">${t('panel.retry')}</button>
-<button data-action="showLogs">${t('panel.showLogs')}</button></div>`,
+<button data-action="showLogs">${t('panel.showLogs')}</button>${connectExternalButton(t, opts)}</div>`,
   );
 }
 
-/** 服务断开占位页：重连 + 查看日志 */
-export function disconnectedPage(t: T, ctx: PageCtx): string {
+/** 服务断开占位页：重连 + 查看日志（可选连接外部实例） */
+export function disconnectedPage(t: T, ctx: PageCtx, opts?: PageActionOpts): string {
   return shell(
     ctx,
     t('panel.disconnectedTitle'),
     '',
     `<div class="center"><p>${t('panel.disconnectedTitle')}</p>
 <button data-action="reconnect">${t('panel.reconnect')}</button>
-<button data-action="showLogs">${t('panel.showLogs')}</button></div>`,
+<button data-action="showLogs">${t('panel.showLogs')}</button>${connectExternalButton(t, opts)}</div>`,
   );
 }
 
@@ -622,14 +636,14 @@ if (input) {
   );
 }
 
-/** 手动停止后的占位页 */
-export function stoppedPage(t: T, ctx: PageCtx): string {
+/** 手动停止后的占位页（可选连接外部实例） */
+export function stoppedPage(t: T, ctx: PageCtx, opts?: PageActionOpts): string {
   return shell(
     ctx,
     t('status.stopped'),
     '',
     `<div class="center"><p>${t('status.stopped')}</p>
-<button data-action="reconnect">${t('panel.reconnect')}</button></div>`,
+<button data-action="reconnect">${t('panel.reconnect')}</button>${connectExternalButton(t, opts)}</div>`,
   );
 }
 

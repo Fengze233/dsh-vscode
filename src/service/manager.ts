@@ -93,6 +93,10 @@ export class ServiceManager {
   private stopRequested = false;
   /** 插件自己启动的子进程（复用外部服务时为 null） */
   private child: ChildProcessLike | null = null;
+  /** 上次配置里的目标地址：用于区分「用户改了 host/port」与无关设置变更 */
+  private configuredTarget: { host: string; port: number };
+  /** 显式连接外部实例后进入外部管理模式：只探测复用，绝不自动拉起子进程 */
+  private externalOnly = false;
   /** 旧版 dsh 不支持 --no-open：本次会话检测到后置 true，后续启动一律去掉该参数 */
   private noOpenDisabled = false;
   /** 最近一次启动子进程的 stderr 缓冲（有界，用于识别 "unknown option '--no-open'" 崩溃根因） */
@@ -110,6 +114,7 @@ export class ServiceManager {
   };
 
   constructor(private opts: ManagerOptions, private deps: ManagerDeps) {
+    this.configuredTarget = { host: opts.host, port: opts.port };
     // 启动总超时以 ManagerOptions 为准（dsh.startTimeoutMs 经 toManagerOptions 传入）；
     // deps.startTimeoutMs 仅作为测试注入默认使用。注意不能反过来判"deps 没值才取 options"：
     // 测试 harness 总会塞 deps 默认值，那样配置将永远不生效（issue #23 实现时踩过）。
@@ -175,6 +180,31 @@ export class ServiceManager {
     return this.op;
   }
 
+  /**
+   * 显式连接外部管理的 DSH 实例（issue #61）。
+   *
+   * 与 ensureRunning 的区别：即使 autoStart=true 也只探测目标地址，探测不到就报错，
+   * 不会改端口、不会 spawn 子进程；停止时也只会回到 idle，外部进程保持运行。
+   */
+  connectExternal(host: string, port: number): Promise<ServiceSnapshot> {
+    if (this.op) return this.op.then(() => this.connectExternal(host, port));
+    const task = (async () => {
+      // 若当前连接的是插件自己启动的实例，先收掉，避免切换目标后遗留子进程
+      if (this.child) await this.stopOwned();
+      this.clearHealthWatch();
+      this.opts.host = host;
+      this.opts.port = port;
+      this.externalOnly = true;
+      this.stopRequested = false;
+      return this.doStart();
+    })();
+    const wrapped = task.finally(() => {
+      if (this.op === wrapped) this.op = null;
+    });
+    this.op = wrapped;
+    return wrapped;
+  }
+
   /** 停止：仅停止插件自己启动的服务；启动流程进行中也会立即停掉已 spawn 的子进程 */
   async stop(): Promise<void> {
     this.stopRequested = true;
@@ -222,8 +252,8 @@ export class ServiceManager {
     }
     if (probe === 'foreign') {
       // 端口被其他程序占用：自动临时替换为第一个空闲端口（仅本次会话生效，不写配置）。
-      // 不自动启动时替换端口没有意义，保持原「端口被占用」提示。
-      if (this.opts.autoStart) {
+      // 不自动启动或显式外部管理模式时替换端口没有意义，保持原「端口被占用」提示。
+      if (this.opts.autoStart && !this.externalOnly) {
         const fallback = await findFreePort(
           this.opts.host, this.opts.port, PORT_FALLBACK_ATTEMPTS, this.deps.probeService, this.opts.timeoutMs,
         );
@@ -245,7 +275,7 @@ export class ServiceManager {
         return this.getSnapshot();
       }
     }
-    if (!this.opts.autoStart) {
+    if (!this.opts.autoStart || this.externalOnly) {
       this.set({ state: 'failed', error: 'err.notRunning' });
       return this.getSnapshot();
     }
@@ -514,17 +544,29 @@ export class ServiceManager {
 
   /** 应用新配置；profile/host/port 变化且自启服务在跑时自动重启 */
   reconfigure(opts: ManagerOptions): Promise<ServiceSnapshot> {
-    const targetChanged = this.opts.host !== opts.host || this.opts.port !== opts.port ||
-      (this.opts.profile ?? 'web') !== (opts.profile ?? 'web');
-    this.opts = opts;
+    // 显式连接外部实例后，只有用户真的改了 host/port 才退出外部管理模式；
+    // 缩放/语言等无关设置变更不能把连接目标悄悄改回配置里的地址。
+    const configTargetChanged = this.configuredTarget.host !== opts.host || this.configuredTarget.port !== opts.port;
+    this.configuredTarget = { host: opts.host, port: opts.port };
+    const keepExternalTarget = this.externalOnly && !configTargetChanged;
+    if (!keepExternalTarget) this.externalOnly = false;
+    const nextOpts = keepExternalTarget ? { ...opts, host: this.opts.host, port: this.opts.port } : opts;
+    const targetChanged = this.opts.host !== nextOpts.host || this.opts.port !== nextOpts.port ||
+      (this.opts.profile ?? 'web') !== (nextOpts.profile ?? 'web');
+    this.opts = nextOpts;
     // 同步启动超时（issue #23）：设置项改后立即生效，否则要重载窗口才生效
     if (opts.startTimeoutMs !== undefined) {
       this.deps.startTimeoutMs = opts.startTimeoutMs;
     }
     if (targetChanged) {
       if (this.child) return this.restart();
-      // 复用外部服务时只更新地址展示，实际可达性由下次 ensureRunning 重新探测
-      if (this.snapshot.state === 'ready') this.set({ url: this.url() });
+      // 复用外部服务时目标地址变了：不能直接改 URL 后继续显示 ready，
+      // 否则 ensureRunning 会因 ready 短路而不再探测新地址（issue #61 配置切换）。
+      if (this.snapshot.state === 'ready') {
+        this.clearHealthWatch();
+        this.set({ state: 'idle', url: null, owned: false, error: null });
+        return this.ensureRunning();
+      }
     }
     return Promise.resolve(this.getSnapshot());
   }

@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.5.4] - 2026-12-15
 
 ### 新增
 
@@ -12,6 +12,8 @@
   - 实现完整设备配对流（`POST /pairing/request`、`/pairing/status`、`/pairing/cancel`）并持久化签名会话 cookie；
   - 登录框支持直接粘贴 43 位裸 token、`localhost` 别名以及 `--public-url` 链接并自动归一化到当前目标 `host:port`（不同回环端口仍保留原 host 触发不匹配提示）。
 - **扩展显示语言覆盖（`dsh.language`）与完整英文日志/右键菜单本地化**：新增 `dsh.language`（`auto` / `en` / `zh-cn`）设置，支持不改 VS Code 界面语言独立切换扩展日志、状态栏 tooltip 与面板提示语言，修改设置后即时刷新；同步把 Output 通道日志与桥接右键菜单（`Copy` / `Paste` / `Cut` / `Select All` / `Undo` / `Redo`）纳入中英双语本地化，简体中文体验保持不变。
+- **连接外部实例（#61）**：新增 `DSH: 连接外部实例` 命令与 `dsh.connectExternal` 消息入口；关闭 `dsh.autoStart` 后失败/停止占位页也会显示该按钮。用户可输入 `host:port` 或启动网址，插件探测并切换到运行中的外部 DSH，不拉起子进程；从自启服务切换时会先停止旧子进程，停止外部连接也不会误停外部进程。
+- **自动清理登录记录（#64）**：新增 `DSH: 清理登录记录` 命令，激活时也会检查 DSH Desktop 的 `Network/Cookies` 数据库；当环回 `dsh-auth-*` Cookie 超过阈值时先备份数据库，再删除过期认证 Cookie，并清理本插件自身的历史备份与过期 launch-url 文件。需要运行时内置 `node:sqlite`，不支持时记录跳过日志；不会删除其他 Cookie 或 DSH 凭据。
 
 ### 修复
 
@@ -22,10 +24,19 @@
   （如 `https://example.com/?token=…`）时，按进程级 token 改写到扩展实际通信的回环
   目标后再兑换 cookie；手动粘贴公网启动网址同样支持。环回地址但端口不匹配的残留输出
   仍会被拒绝。
+- **DSH Desktop 0.3 环境头显示「未知」版本（#56）**：Desktop 0.3 将 CLI 运行时打进
+  `resources/app.asar`，磁盘上不再有可读的 `package.json`。新增 asar 清单读取，
+  按 `dsh/node_modules/@deepseek-ai/dsh/package.json` 读取真实版本。
+- **启动超时后残留子进程与双面板重复启动（#57 / #63）**：超时先停止本次拉起的子进程
+  再允许重试；`ensureRunning` 并发调用共享同一个启动过程，两个面板不会各拉一个实例；
+  失败页与停止页区分自启/外部实例，避免误判端口占用。配置切换 host/port 后外部目标
+  也会重新探测，不再因 ready 快照短路沿用旧地址。
+- **外部实例与自动启动文档对齐（#61 / #62）**：README 中英补充关闭 `dsh.autoStart`
+  后连接外部实例的方式，并同步登录页排查说明。
 
 ### 测试
 
-测试用例共 457 个；本地 Windows 验证 434 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
+测试用例共 475 个；本地 Linux 验证 472 个通过、3 个按环境门控跳过。
 
 ## [0.5.2] - 2026-12-13
 

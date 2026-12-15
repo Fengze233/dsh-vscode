@@ -2,7 +2,31 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { parseLaunchUrlLine, tokenFromLaunchUrl, pickLaunchUrl, localizeLaunchUrl, readBridgeLaunchUrl } from '../src/service/launchUrl';
+import {
+  parseLaunchUrlLine, tokenFromLaunchUrl, pickLaunchUrl, localizeLaunchUrl, readBridgeLaunchUrl,
+  parseExternalTarget,
+} from '../src/service/launchUrl';
+
+test('parseExternalTarget：完整启动网址保留 token，裸 host:port 与默认端口也能解析', () => {
+  const token = 'ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
+  assert.deepEqual(parseExternalTarget(`http://127.0.0.1:4000/?token=${token}`), {
+    host: '127.0.0.1', port: 4000, launchUrl: `http://127.0.0.1:4000/?token=${token}`,
+  });
+  assert.deepEqual(parseExternalTarget('127.0.0.1:4000'), { host: '127.0.0.1', port: 4000, launchUrl: null });
+  assert.deepEqual(parseExternalTarget('https://dsh.example.com/'), {
+    host: 'dsh.example.com', port: 443, launchUrl: null,
+  });
+  assert.deepEqual(parseExternalTarget('http://[::1]:3080/'), { host: '[::1]', port: 3080, launchUrl: null });
+});
+
+test('parseExternalTarget：空值、非法协议、缺 host、非法端口返回 null', () => {
+  assert.equal(parseExternalTarget(''), null);
+  assert.equal(parseExternalTarget('   '), null);
+  assert.equal(parseExternalTarget('file:///etc/passwd'), null);
+  assert.equal(parseExternalTarget('javascript:alert(1)'), null);
+  assert.equal(parseExternalTarget('http:///'), null);
+  assert.equal(parseExternalTarget('http://127.0.0.1:99999/'), null);
+});
 
 test('parseLaunchUrlLine：0.1.2 鉴权行（带 token）→ 返回完整 URL', () => {
   const line = 'dsh web: http://127.0.0.1:3080/?token=ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
