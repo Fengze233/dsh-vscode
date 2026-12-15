@@ -118,7 +118,8 @@ export async function exchangeSession(
     return { status: 'rejected', authority: '(unknown)', reason: '启动网址无法解析（缺少有效的 token 参数）' };
   }
   const now = deps.now?.() ?? Date.now();
-  const res = await deps.fetchImpl(launchUrl, { redirect: 'manual' });
+  const res = await deps.fetchImpl(launchUrl, { redirect: 'manual', signal: AbortSignal.timeout(10000) });
+  void res.body?.cancel().catch(() => {});
   if (res.status === 200) return { status: 'no-auth', authority: target.authority }; // 旧版 dsh
   if (res.status === 303) {
     const cookie = extractDshCookie(res);
@@ -179,6 +180,7 @@ export async function probeSession(
       signal: controller.signal,
       ...(record === undefined ? {} : { headers: { cookie: record.cookie } }),
     });
+    void res.body?.cancel().catch(() => {});
     if (res.status === 200) return 'ok';
     if (res.status === 401 || res.status === 403) return 'expired';
     return 'ok'; // 其它状态（303 等）：服务在响应，会话问题由后续真实请求暴露
@@ -187,4 +189,31 @@ export async function probeSession(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** 同一上游的并发 401 共用一次复核。业务接口拒绝、探测超时都不能清除登录。 */
+export function createSessionRecovery(deps: SessionDeps, current: () => string | null,
+  renew: () => Promise<void>, log: (line: string) => void) {
+  let active: { authority: string; task: Promise<void> } | undefined;
+  let cooldown: { authority: string; until: number } | undefined;
+  const now = deps.now ?? Date.now;
+  return async (authority: string, cookie: string | undefined, route: string): Promise<void> => {
+    const matches = () => current() === authority && getValidSession(authority, deps)?.cookie === cookie;
+    if (active?.authority === authority) return active.task;
+    if (!matches() || (cooldown?.authority === authority && now() < cooldown.until && route !== '/')) return;
+    const task = (async () => {
+      const result = await probeSession(authority, deps);
+      if (!matches()) return;
+      log(`[auth] HTTP 401 ${route}，主会话复核：${result}`);
+      if (result === 'expired') {
+        dropSession(authority, deps);
+        await renew();
+      }
+      cooldown = { authority, until: now() + (result === 'down' ? 5000 : 1500) };
+    })();
+    active = { authority, task };
+    try { await task; } finally {
+      if (active?.task === task) active = undefined;
+    }
+  };
 }

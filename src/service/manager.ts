@@ -467,14 +467,23 @@ export class ServiceManager {
     this.clearHealthWatch();
     const interval = this.deps.healthIntervalMs ?? DEFAULT_HEALTH_INTERVAL_MS;
     if (interval <= 0) return;
-    this.healthTimer = setInterval(() => {
-      void this.deps.probeService(this.opts.host, this.opts.port, this.opts.timeoutMs).then((result) => {
-        if (result !== 'dsh' && this.snapshot.state === 'ready') {
-          this.clearHealthWatch(); // 已回 idle，定时器自清理，不空转
-          this.set({ state: 'idle', url: null, owned: false, error: null });
-        }
-      });
+    let failures = 0;
+    let probing = false;
+    const timer = setInterval(async () => {
+      if (probing) return;
+      probing = true;
+      const { host, port, timeoutMs } = this.opts;
+      const result = await this.deps.probeService(host, port, timeoutMs).catch(() => 'down');
+      probing = false;
+      if (this.healthTimer !== timer || this.snapshot.state !== 'ready' ||
+          host !== this.opts.host || port !== this.opts.port) return;
+      if (result === 'dsh') { failures = 0; return; }
+      // 短暂超时不卸载面板；端口已被其他服务接管则立即停止转发。
+      if (result === 'down' && ++failures < 3) return;
+      this.clearHealthWatch();
+      this.set({ state: 'idle', url: null, owned: false, error: null });
     }, interval);
+    this.healthTimer = timer;
   }
 
   /** 清除健康探测定时器 */

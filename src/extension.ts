@@ -21,7 +21,7 @@ import { createDshProxy, type DshProxy } from './service/proxy';
 import {
   exchangeSession,
   getValidSession,
-  dropSession,
+  createSessionRecovery,
   parseLaunchTarget,
   type SessionStore,
   type StoredSession,
@@ -402,6 +402,8 @@ export function activate(context: vscode.ExtensionContext): void {
   // 外部启动场景：面板显示「需要登录」引导页，粘贴一次启动网址（30 天一次，见 authRequiredPage）。
   let authSessionState: AuthUiState = 'pending';
   let authBusy = false; // runAuthOnce 防并发
+  let retryTimer: NodeJS.Timeout | undefined;
+  context.subscriptions.push({ dispose: () => clearTimeout(retryTimer) });
   /** 启动网址宽限已用标记：服务 HTTP 就绪早于 stdout 打印启动网址（dsh 在插件 boot 后才 announce），
    * 首次无网址时先 pending 等待 URL 到达，宽限后再无网址才判定为「外部启动」（避免 needed 闪现） */
   let launchGraceUsed = false;
@@ -436,7 +438,11 @@ export function activate(context: vscode.ExtensionContext): void {
    *   并触发 onAuthFailure 重新判定（见下），而不是让面板卡死。
    */
   function ensureProxyStarted(): void {
-    if (authProxyStarted || manager === null) return;
+    if (authProxy !== null || manager === null) return;
+    const recover = createSessionRecovery({ fetchImpl: fetch, store: sessionStore },
+      () => authProxy === proxy && !authBusy && !retryTimer && authSessionState === 'ok' && manager?.getSnapshot().state === 'ready'
+        ? serviceAuthority() : null,
+      () => runAuthOnce(true), appendLog);
     const proxy = createDshProxy({
       getTarget: () => {
         if (manager!.getSnapshot().state !== 'ready') return null;
@@ -444,17 +450,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const session = getValidSession(`${host}:${port}`, { fetchImpl: fetch, store: sessionStore });
         return { url: `http://${host}:${port}`, cookie: session?.cookie };
       },
-      // 上游 401（会话失效/凭据被重置）：丢弃会话并回到 pending → runAuthOnce 重判
-      // （自启且有可用启动网址则自动重兑；外部服务则落到「需要登录」引导页，不永久卡 401）
-      onAuthFailure: () => {
-        if (authSessionState !== 'ok') return; // 防抖：只在 ok 状态下降级
-        appendLog('[auth] 上游返回 401：会话失效，重新判定…');
-        const { host, port } = manager!.getTarget();
-        dropSession(`${host}:${port}`, { fetchImpl: fetch, store: sessionStore });
-        authSessionState = 'pending';
-        refreshPanels();
-        setTimeout(() => void runAuthOnce(), 500);
-      },
+      onAuthFailure: (target, route) => recover(new URL(target.url).host, target.cookie, route),
       log: (line) => appendLog(line),
     });
     authProxy = proxy;
@@ -477,15 +473,17 @@ export function activate(context: vscode.ExtensionContext): void {
    * 3. 有启动网址但无 token（≤0.1.1 无鉴权）→ ok（不需要会话）；
    * 4. 都没有（外部启动的 DSH）→ needed（面板显示登录引导页）。
    */
-  async function runAuthOnce(): Promise<void> {
-    if (authBusy) return;
+  async function runAuthOnce(silent = false, retry = 0): Promise<void> {
+    if (authBusy || manager?.getSnapshot().state !== 'ready') return;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
     authBusy = true;
+    const authority = serviceAuthority();
     try {
-      const authority = serviceAuthority();
       if (getValidSession(authority, { fetchImpl: fetch, store: sessionStore }) !== undefined) {
         authSessionState = 'ok';
         ensureProxyStarted();
-        refreshPanels();
+        if (!silent) refreshPanels();
         return;
       }
       let launch = latestLaunchUrl;
@@ -510,6 +508,7 @@ export function activate(context: vscode.ExtensionContext): void {
         authSessionState = 'ok';
       } else if (launch !== null) {
         const r = await exchangeSession(launch, { fetchImpl: fetch, store: sessionStore });
+        if (manager?.getSnapshot().state !== 'ready' || serviceAuthority() !== authority) return;
         if (r.status === 'ok') {
           appendLog(`[auth] 会话兑换成功（${r.authority}，有效期至 ${new Date(r.expiresAt).toLocaleString()}）`);
           authSessionState = 'ok';
@@ -521,7 +520,7 @@ export function activate(context: vscode.ExtensionContext): void {
           authSessionState = 'needed'; // 网址已失效：面板引导用户粘贴最新启动网址
         }
       } else {
-        if (!launchGraceUsed) {
+        if (!silent && !launchGraceUsed) {
           // stdout 的启动网址可能晚于 HTTP 就绪到达（dsh 全量插件 boot 后才 announce）：
           // 先保持 pending，宽限 2.5s 后重判——期间 URL 到达则自动兑换，仍未到才是外部启动
           launchGraceUsed = true;
@@ -535,17 +534,26 @@ export function activate(context: vscode.ExtensionContext): void {
         authSessionState = 'needed';
       }
       ensureProxyStarted();
-      refreshPanels();
-    } catch (err) {
+      if (!silent || authSessionState === 'needed') refreshPanels();
+    } catch {
       // 兑换的网络级异常（瞬时断连等）：不能把面板卡在 pending；仅当服务仍就绪时延时重试
-      appendLog(`[auth] 会话判定异常（3 秒后自动重试）: ${String(err)}`);
-      if (manager?.getSnapshot().state === 'ready') {
-        setTimeout(() => void runAuthOnce(), 3000);
+      const delay = Math.min(3000 * 2 ** retry, 30000);
+      appendLog(`[auth] 会话判定异常（${delay / 1000} 秒后自动重试）`);
+      if (manager?.getSnapshot().state === 'ready' && serviceAuthority() === authority) {
+        retryTimer = setTimeout(() => {
+          retryTimer = undefined;
+          if (manager?.getSnapshot().state === 'ready' && serviceAuthority() === authority &&
+              authSessionState === (silent ? 'ok' : 'pending') &&
+              !getValidSession(authority, { fetchImpl: fetch, store: sessionStore })) {
+            void runAuthOnce(silent, retry + 1);
+          }
+        }, delay);
       } else {
         refreshPanels(); // 服务已不在 ready：状态页由 manager 驱动，ready 时 onChange 会重触发
       }
     } finally {
       authBusy = false;
+      if (manager?.getSnapshot().state === 'ready' && serviceAuthority() !== authority) void runAuthOnce();
     }
   }
 
