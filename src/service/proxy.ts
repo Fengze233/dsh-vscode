@@ -40,11 +40,8 @@ export interface ProxyTarget {
 export interface DshProxyDeps {
   /** 取当前转发目标；返回 null 时对请求回 503（服务未就绪） */
   getTarget: () => ProxyTarget | null;
-  /**
-   * 上游返回 401（会话失效/服务端凭据被重置）时回调——只作为信号，不阻断透传。
-   * 由调用方决定是否丢弃会话并重新走兑换/登录（否则面板会永久停在 401 页）。
-   */
-  onAuthFailure?: () => void;
+  /** 复核发起请求时的会话；只传脱敏路由，不传查询参数。 */
+  onAuthFailure?: (target: ProxyTarget, route: string) => void | Promise<void>;
   /** 日志出口（可选） */
   log?: (line: string) => void;
 }
@@ -155,7 +152,7 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
    * 连接（升级后由用户负责），stop 时必须自行销毁，否则 close 永不回调 */
   const upgradeClients = new Set<Socket>();
 
-  const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+  const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse, retry = false): void => {
     if (!isPanelRequest(req, state.port)) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('403：仅允许本机 VS Code 面板访问 DSH 代办。');
@@ -168,14 +165,32 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
       return;
     }
     const up = buildUpstreamRequest(req, target);
-    const upReq = http.request(up, (upRes) => {
-      // 会话失效信号（401 由服务端凭据/会话状态决定）：透传的同时通知调用方自愈
-      if (upRes.statusCode === 401) deps.onAuthFailure?.();
+    const path = up.path.split(/[?#]/, 1)[0];
+    const route = path === '/' ? '/' : path.match(/^\/api\/[a-z-]{1,32}(?=\/|$)/)?.[0] ?? '/…';
+    const upReq = http.request(up, async (upRes) => {
+      if (!retry && upRes.statusCode === 401 && deps.onAuthFailure) {
+        try {
+          await deps.onAuthFailure(target, route);
+          if (res.destroyed || res.headersSent) { upRes.resume(); return; }
+          const next = deps.getTarget();
+          // 只重放无请求体的只读请求。旧请求不得跨服务转发，写请求由调用方决定是否重试。
+          if (next?.url === target.url && next.cookie && next.cookie !== target.cookie &&
+              (up.method === 'GET' || up.method === 'HEAD') && !req.headers['transfer-encoding'] &&
+              !Number(req.headers['content-length'])) {
+            upRes.resume();
+            handleRequest(req, res, true);
+            return;
+          }
+        } catch {
+          deps.log?.('[proxy] 会话复核失败，保留原始响应');
+        }
+      }
+      if (res.destroyed || res.headersSent) { upRes.resume(); return; }
       res.writeHead(upRes.statusCode ?? 502, filterResponseHeaders(upRes.headers));
       upRes.pipe(res); // 响应体流式透传（SSE/大文件不整包缓冲）
     });
     upReq.on('error', (err) => {
-      deps.log?.(`[proxy] 上游请求失败 ${req.method} ${req.url}: ${String(err)}`);
+      deps.log?.(`[proxy] 上游请求失败 ${req.method} ${route}: ${String(err)}`);
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
         res.end(`DSH 上游不可达: ${String(err)}`);
@@ -184,7 +199,8 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
       }
     });
     // 请求体流式透传（上传大文件场景）；无 body 时 end 即发
-    req.pipe(upReq);
+    if (retry) upReq.end();
+    else req.pipe(upReq);
     req.on('error', () => upReq.destroy());
   };
 

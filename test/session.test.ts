@@ -6,6 +6,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   exchangeSession,
+  createSessionRecovery,
   getValidSession,
   dropSession,
   probeSession,
@@ -24,6 +25,43 @@ function memStore(): SessionStore & { map: Map<string, StoredSession> } {
     delete: (k) => void map.delete(k),
   };
 }
+
+test('接口 401：主会话有效或探测断网时保留 cookie，并合并并发探测', async () => {
+  const store = memStore();
+  const authority = 'localhost:3080';
+  let now = 0, probes = 0, renewals = 0;
+  store.set(`auth-session:${authority}`, { authority, cookie: 'a=1', issuedAt: 0, expiresAt: 100000 });
+  const deps = { store, now: () => now, fetchImpl: async () => {
+    probes++;
+    if (probes === 2) throw new Error('offline');
+    return new Response('', { status: probes === 1 ? 200 : 401 });
+  } };
+  const recover = createSessionRecovery(deps, () => authority, async () => { renewals++; }, () => {});
+  const request = () => recover(authority, 'a=1', '/api/test');
+  await Promise.all([request(), request()]);
+  await request();
+  assert.equal(probes, 1);
+  now += 2000;
+  await request();
+  assert.equal(probes, 2);
+  assert.equal(renewals, 0);
+  assert.equal(getValidSession(authority, deps)?.cookie, 'a=1');
+  now += 6000;
+  await Promise.all([request(), request()]);
+  assert.equal(renewals, 1);
+  assert.equal(getValidSession(authority, deps), undefined);
+});
+
+test('主会话复核期间换证，过时的 401 不得删除新会话', async () => {
+  const store = memStore();
+  const authority = 'localhost:3080';
+  const deps = { store, fetchImpl: async () => new Response('', { status: 401 }) };
+  const recover = createSessionRecovery(deps, () => authority, async () => assert.fail(), () => {});
+  const task = recover(authority, undefined, '/');
+  store.set(`auth-session:${authority}`, { authority, cookie: 'a=2', issuedAt: 0, expiresAt: Date.now() + 60000 });
+  await task;
+  assert.equal(getValidSession(authority, deps)?.cookie, 'a=2');
+});
 
 /** 启动本地 HTTP 服务器 */
 async function serve(handler: http.RequestListener): Promise<{ server: http.Server; port: number }> {

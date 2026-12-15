@@ -176,6 +176,30 @@ test('上游 401 → 透传的同时触发 onAuthFailure（会话失效自愈信
   }
 });
 
+test('静默换证后仅重试一次 GET，不重放 POST，日志路由去除参数和标识符', async () => {
+  let cookie = 'session=old';
+  const calls: string[] = [];
+  const routes: string[] = [];
+  const up = await serveUpstream((req, res) => {
+    calls.push(`${req.method} ${req.headers.cookie}`);
+    res.writeHead(req.headers.cookie === 'session=1' && req.method === 'GET' ? 200 : 401);
+    res.end('result');
+  });
+  const proxy = createDshProxy({
+    getTarget: () => ({ url: `http://127.0.0.1:${up.port}`, cookie }),
+    onAuthFailure: async (_, route) => { routes.push(route); cookie = `session=${routes.length}`; },
+  });
+  await proxy.start();
+  try {
+    const url = new URL('/api/chat/private?token=secret', proxy.baseUrl);
+    assert.equal((await fetch(url)).status, 200);
+    assert.equal((await fetch(url, { method: 'POST', body: 'send' })).status, 401);
+    assert.equal((await fetch(url)).status, 401);
+    assert.deepEqual(calls, ['GET session=old', 'GET session=1', 'POST session=1', 'GET session=2', 'GET session=3']);
+    assert.deepEqual(routes, ['/api/chat', '/api/chat', '/api/chat']);
+  } finally { await proxy.stop(); closeUp(up); }
+});
+
 test('POST 大请求体（1MB）完整透传', async () => {
   const big = Buffer.alloc(1024 * 1024, 0x5a); // 1MB
   const up = await serveUpstream((req, res) => {

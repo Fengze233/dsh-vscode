@@ -433,10 +433,22 @@ test('复用外部服务失联：健康探测发现后回到 idle（面板显示
   h.probeQueue = ['dsh'];
   await h.manager.ensureRunning();
   assert.equal(h.manager.getSnapshot().state, 'ready');
-  h.probeQueue = ['down']; // 外部服务失联
-  await new Promise((r) => setTimeout(r, 90));
-  assert.equal(h.manager.getSnapshot().state, 'idle');
-  h.manager.dispose();
+  try {
+    h.probeQueue = ['down', 'down', 'dsh', 'down', 'down', 'down'];
+    const before = h.probeCount;
+    await waitFor(() => h.manager.getSnapshot().state === 'idle');
+    assert.equal(h.probeCount - before, 6, '成功探测应重置连续失败次数');
+  } finally { h.manager.dispose(); }
+});
+
+test('端口变成其他服务时不等待三次超时', async () => {
+  const h = makeHarness({}, { healthIntervalMs: 10 });
+  try {
+    h.probeQueue = ['dsh', 'foreign'];
+    await h.manager.ensureRunning();
+    await waitFor(() => h.manager.getSnapshot().state === 'idle');
+    assert.equal(h.probeCount, 2);
+  } finally { h.manager.dispose(); }
 });
 
 test('Windows spawn 带 cwd 同步抛 EINVAL 时自动去掉 cwd 重试一次并成功', async () => {
