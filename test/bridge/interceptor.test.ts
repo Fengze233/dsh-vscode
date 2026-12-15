@@ -20,6 +20,11 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+/** vm 沙箱内创建的对象原型来自另一个 realm：转成纯 JSON 值再做 deepEqual */
+function plain(value: unknown): unknown {
+  return JSON.parse(JSON.stringify(value));
+}
+
 const REJECT_BODY = {
   rpcId: 'orig-1',
   result: {
@@ -38,6 +43,10 @@ function loadBridge(opts: {
   fetch: (input: unknown, init: any) => Promise<Response>
   /** 「本轮改动」清单缓存桩：扩展宿主按 key 返回缓存 payload（undefined = 无缓存） */
   summaryCache?: (key: string) => unknown
+  /** 模拟扩展对 snapshotTurn 的保存回执（indices = 实际保存的文件下标） */
+  autoSnapshotAck?: boolean
+  /** 模拟扩展对 snapshotStateQuery 的元数据回执（没有快照返回 []） */
+  snapshotIndices?: (sessionId: string, seq: number) => number[]
 }) {
   const outDir = join(tmpdir(), 'dsh-bridge-it-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
   // 静默构建（buildBridgeClient 会 console.log 一行，避免污染 node --test 的 TAP 流——
@@ -85,6 +94,18 @@ function loadBridge(opts: {
         emitWin('message', cached === undefined
           ? { kind: 'cacheSummaryAck', requestId: msg.requestId }
           : { kind: 'cacheSummaryAck', requestId: msg.requestId, payload: cached });
+      } else if (msg?.kind === 'snapshotTurn' && opts.autoSnapshotAck) {
+        // 模拟扩展保存完一轮快照后的回执：之后点击应走快路径（不再向 Host 取 diff）
+        emitWin('message', {
+          kind: 'snapshotTurnAck', sessionId: msg.sessionId, seq: msg.seq,
+          indices: Array.isArray(msg.files) ? msg.files.map((f: any) => f.index) : [],
+        });
+      } else if (msg?.kind === 'snapshotStateQuery' && typeof msg.requestId === 'string') {
+        const indices = opts.snapshotIndices === undefined ? [] : opts.snapshotIndices(msg.sessionId, msg.seq);
+        emitWin('message', {
+          kind: 'snapshotStateAck', requestId: msg.requestId, sessionId: msg.sessionId, seq: msg.seq,
+          indices: Array.isArray(indices) ? indices : [],
+        });
       }
     },
   };
@@ -921,6 +942,306 @@ test('「本轮改动」turn 快照：diff 请求失败 → 退回不带 diff �
     assert.equal(diffs.length, 1);
     assert.equal(diffs[0].diff, undefined, '取不到快照时不应带 diff（扩展退回 git 基线）');
     assert.equal(diffs[0].path, 'src/a.ts');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('快照预采集：summary 成功 → 立即抓本轮每个文件的 diff 并转发 snapshotTurn', async () => {
+  const SUMMARY = {
+    turn: 5, cwd: '/ws', total: 2, added: 2, deleted: 1,
+    files: [
+      { path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 1 },
+      { path: 'src/b.ts', display: 'src/b.ts', added: 1, deleted: 0 },
+    ],
+  };
+  const DIFF_A = {
+    kind: 'text', path: 'src/a.ts', display: 'src/a.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+  };
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      if (url.includes('/api/changes.diff') && url.includes('index=0')) return jsonResponse(DIFF_A);
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 80));
+    const snaps = b.parentMessages.filter((m: any) => m.kind === 'snapshotTurn');
+    assert.equal(snaps.length, 1);
+    assert.equal(snaps[0].sessionId, 's1');
+    assert.equal(snaps[0].seq, 7);
+    assert.equal(snaps[0].turn, 5);
+    assert.equal(snaps[0].cwd, '/ws');
+    // 只转发取到 diff 的文件（index=1 的 404 文件不在里面）
+    assert.deepEqual(plain(snaps[0].files), [{ index: 0, path: 'src/a.ts', display: 'src/a.ts', diff: DIFF_A }]);
+
+    // 同一轮不会重复发起采集
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(b.parentMessages.filter((m: any) => m.kind === 'snapshotTurn').length, 1);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('点击改动入口：带 data-chat-turn 的轮次 → openDiff 携带精确快照坐标（sessionId/seq/index/turn）', async () => {
+  const SUMMARY = {
+    turn: 5, cwd: '/ws', total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const DIFF = {
+    kind: 'text', path: 'src/a.ts', display: 'src/a.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+  };
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      if (url.includes('/api/changes.diff')) return jsonResponse(DIFF);
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 60));
+
+    const turnNode = { getAttribute: (name: string) => (name === 'data-chat-turn' ? '5' : null) };
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'edit' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        if (sel === '[data-chat-turn]') return turnNode;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
+
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1);
+    assert.deepEqual(plain(diffs[0].snapshot), { sessionId: 's1', seq: 7, index: 0, turn: 5 });
+    assert.equal(diffs[0].path, 'src/a.ts');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('同一文件多轮改动：按点击所在 turn 匹配对应轮次坐标，而不是最近一轮', async () => {
+  const summary = (turn: number) => ({
+    turn, cwd: '/ws', total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  });
+  const DIFF = {
+    kind: 'text', path: 'src/a.ts', display: 'src/a.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+  };
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) {
+        const seq = Number(new URL(url).searchParams.get('seq'));
+        return jsonResponse(summary(seq === 7 ? 5 : 6));
+      }
+      if (url.includes('/api/changes.diff')) return jsonResponse(DIFF);
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // 先开旧轮（turn 5 / seq 7），再开新轮（turn 6 / seq 9），两轮都改了 src/a.ts
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 40));
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=9');
+    await new Promise((r) => setTimeout(r, 40));
+
+    const clickInTurn = (turn: string) => {
+      const turnNode = { getAttribute: (name: string) => (name === 'data-chat-turn' ? turn : null) };
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'write' : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          if (sel === '[data-chat-turn]') return turnNode;
+          return button;
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+      return button;
+    };
+    clickInTurn('5');
+    await new Promise((r) => setTimeout(r, 50));
+    clickInTurn('6');
+    await new Promise((r) => setTimeout(r, 50));
+
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 2);
+    assert.deepEqual(plain(diffs[0].snapshot), { sessionId: 's1', seq: 7, index: 0, turn: 5 });
+    assert.deepEqual(plain(diffs[1].snapshot), { sessionId: 's1', seq: 9, index: 0, turn: 6 });
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('summary 404 回放缓存后仍能按 turn 定位快照坐标（DSH 重启后的历史卡片可用）', async () => {
+  const SUMMARY = {
+    turn: 5, cwd: '/ws', total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}, 404),
+    summaryCache: (key: string) => (key === 's1:7' ? SUMMARY : undefined),
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const turnNode = { getAttribute: (name: string) => (name === 'data-chat-turn' ? '5' : null) };
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'write' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        if (sel === '[data-chat-turn]') return turnNode;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
+
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1);
+    assert.deepEqual(plain(diffs[0].snapshot), { sessionId: 's1', seq: 7, index: 0, turn: 5 });
+    assert.equal(diffs[0].diff, undefined, 'Host 已不提供 diff 时仍带坐标，扩展侧可读持久化全文快照');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('点击快路径：扩展回执快照已保存后，点击不再向 Host 请求 /api/changes.diff', async () => {
+  const SUMMARY = {
+    turn: 5, cwd: '/ws', total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  const DIFF = {
+    kind: 'text', path: 'src/a.ts', display: 'src/a.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
+  };
+  let diffRequests = 0;
+  const b = loadBridge({
+    autoSnapshotAck: true,
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      if (url.includes('/api/changes.diff')) { diffRequests += 1; return jsonResponse(DIFF); }
+      return jsonResponse({}, 404);
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 80)); // 等预采集 + 回执
+    const beforeClick = diffRequests;
+    assert.ok(beforeClick >= 1, '预采集阶段应取过一次 diff');
+
+    const turnNode = { getAttribute: (name: string) => (name === 'data-chat-turn' ? '5' : null) };
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'edit' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        if (sel === '[data-chat-turn]') return turnNode;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(diffRequests, beforeClick, '点击时不应再向 Host 请求 diff');
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1);
+    assert.deepEqual(plain(diffs[0].snapshot), { sessionId: 's1', seq: 7, index: 0, turn: 5 });
+    assert.equal(diffs[0].diff, undefined, '快路径只带坐标，由扩展直接读本地全文快照');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('点击快路径：页面重开（summary 走缓存回放）时通过 snapshotStateQuery 回执仍可跳过 Host diff', async () => {
+  const SUMMARY = {
+    turn: 5, cwd: '/ws', total: 1, added: 1, deleted: 0,
+    files: [{ path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 0 }],
+  };
+  let diffRequests = 0;
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      if (String(input).includes('/api/changes.diff')) diffRequests += 1;
+      return jsonResponse({}, 404);
+    },
+    summaryCache: (key: string) => (key === 's1:7' ? SUMMARY : undefined),
+    snapshotIndices: (sessionId: string, seq: number) => (sessionId === 's1' && seq === 7 ? [0] : []),
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const res = await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    assert.equal(res.status, 200);
+    await new Promise((r) => setTimeout(r, 40)); // 等询问快照下标 + 回执
+
+    const turnNode = { getAttribute: (name: string) => (name === 'data-chat-turn' ? '5' : null) };
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'write' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        if (sel === '[data-chat-turn]') return turnNode;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert.equal(diffRequests, 0, 'Host 已重启时也应直接走本地快照，不请求 diff');
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1);
+    assert.deepEqual(plain(diffs[0].snapshot), { sessionId: 's1', seq: 7, index: 0, turn: 5 });
+    assert.equal(diffs[0].diff, undefined);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('页面获得焦点或指针交互时向父页面发送 panelFocus（200ms 节流）', () => {
+  const b = loadBridge({ fetch: async () => jsonResponse({}) });
+  try {
+    b.apply();
+    b.emitWin('focus', {});
+    b.emitDoc('pointerdown', {});
+    const focuses = b.parentMessages.filter((m: any) => m.kind === 'panelFocus');
+    assert.equal(focuses.length, 1, '节流窗口内只发送一次 panelFocus');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }

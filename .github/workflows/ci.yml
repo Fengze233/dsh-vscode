@@ -4,7 +4,7 @@ name: CI
 on:
   # main 与两条长期分支之外，功能/修复分支的推送也跑一遍，避免等到开 PR 才发现问题
   push:
-    branches: [main, V0.5.2, 'feat/**', 'fix/**']
+    branches: [main, Next, 'feat/**', 'fix/**']
   pull_request:
 
 # 只读仓库内容；PR 来自 fork 时也不给写权限

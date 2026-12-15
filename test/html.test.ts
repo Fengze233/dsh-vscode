@@ -40,6 +40,17 @@ test('disconnectedPage 与 stoppedPage 都包含重连按钮', () => {
   assert.ok(s.includes('data-action="reconnect"'));
 });
 
+test('issue #61：connectExternal 按钮只在显式开启时渲染到失败/停止占位页', () => {
+  initI18n('en');
+  const off = errorPage(t, ctx(), 'boom');
+  assert.ok(!off.includes('data-action="connectExternal"'));
+  const on = errorPage(t, ctx(), 'boom', { connectExternal: true });
+  assert.ok(on.includes('data-action="connectExternal"'));
+  assert.ok(on.includes(t('panel.connectExternal')));
+  assert.ok(disconnectedPage(t, ctx(), { connectExternal: true }).includes('data-action="connectExternal"'));
+  assert.ok(stoppedPage(t, ctx(), { connectExternal: true }).includes('data-action="connectExternal"'));
+});
+
 test('readyPage 包含目标地址 iframe 且无 sandbox 属性', () => {
   const html = readyPage('http://127.0.0.1:3080/', ctx());
   assert.ok(html.includes('id="dsh-frame"'));
@@ -127,6 +138,14 @@ test('readyPage 握手脚本包含剪贴板读取（粘贴兜底）的上下行�
   assert.ok(html.includes("type === 'bridgeReadTextAck'"), '应接收扩展宿主的读取回执');
   assert.ok(html.includes("kind: 'readTextAck'"), '应把回执转发为 iframe 的 readTextAck');
   assert.ok(html.includes('typeof d.text === \'string\''), '回执应透传剪贴板文本');
+});
+
+test('readyPage 会把外层与 DSH 页面的焦点上报为 panelFocus', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  assert.ok(html.includes("window.addEventListener('focus', () => vscode.postMessage({ type: 'panelFocus' }))"),
+    '外层 webview 获得焦点应上报 panelFocus');
+  assert.ok(html.includes("kind === 'panelFocus'"), '应接收 iframe 的 panelFocus');
+  assert.ok(html.includes("type: 'panelFocus'"), '应转发 panelFocus 给扩展宿主');
 });
 
 test('readyPage 未启用桥接时不注入握手脚本', () => {
@@ -305,4 +324,15 @@ test('readyPage 在麦克风不可用时给出「用浏览器打开」提示（V
   assert.ok(html.includes("postMessage({ type: 'dismissMicHint' })"), '关闭按钮应通知扩展持久化');
   const dismissed = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true }, 1, false);
   assert.ok(!dismissed.includes('id="dsh-mic-hint"'), '已关闭时不得再渲染提示块');
+});
+
+test('authRequiredPage 按 pairingSupported 门控设备配对区块（0.2.2 宿主不显示按钮）', () => {
+  const legacy = authRequiredPage(t, ctx());
+  assert.ok(!legacy.includes('pair-request-btn'), '默认/0.2.2 不应渲染配对按钮');
+  const disabled = authRequiredPage(t, ctx(), { pairingSupported: false });
+  assert.ok(!disabled.includes('pair-request-btn'), 'pairingSupported=false 不应渲染配对按钮');
+  const enabled = authRequiredPage(t, ctx(), { pairingSupported: true });
+  assert.ok(enabled.includes('id="pair-request-btn"'), 'pairingSupported=true 应渲染配对按钮');
+  assert.ok(enabled.includes('id="pair-code"'), 'pairingSupported=true 应渲染配对码容器');
+  assert.ok(enabled.includes('authRequestPairing'), 'pairingSupported=true 应绑定配对消息');
 });

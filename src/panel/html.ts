@@ -22,9 +22,29 @@ export interface BridgeTextDiff {
   hunks: BridgeDiffHunk[];
 }
 
+/** 预采集一轮改动时提交的一个文件（diff = Host 的 turn 快照比较） */
+export interface BridgeSnapshotFile {
+  index: number;
+  path: string;
+  display?: string;
+  diff: BridgeTextDiff;
+}
+
+/** 一轮改动的精确坐标（扩展侧据此取持久化的全文快照） */
+export interface BridgeSnapshotRef {
+  sessionId: string;
+  seq: number;
+  index: number;
+  turn?: number;
+}
+
 /** 面板内按钮发回扩展的消息类型（含桥接跳转与握手回执三类） */
 export type PanelMessage =
   | { type: 'retry' }
+  /** 手动连接外部 DSH 实例（issue #61：autoStart=false 时在占位页直接提供入口） */
+  | { type: 'connectExternal' }
+  | { type: 'authRequestPairing' }
+  | { type: 'authCancelPairing' }
   | { type: 'reconnect' }
   | { type: 'openExternal' }
   | { type: 'restart' }
@@ -33,8 +53,30 @@ export type PanelMessage =
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
   | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
-  /** 「本轮改动」/ 修改类工具行：用 VS Code diff 打开（优先用 DSH 的 turn 快照，退回 git HEAD） */
-  | { type: 'bridgeOpenDiff'; path: string; cwd?: string; missReason?: string; diff?: BridgeTextDiff }
+  /** 「本轮改动」/ 修改类工具行：用 VS Code diff 打开（优先持久化全文快照 → DSH turn 快照 → git HEAD） */
+  | {
+      type: 'bridgeOpenDiff';
+      path: string;
+      cwd?: string;
+      missReason?: string;
+      diff?: BridgeTextDiff;
+      snapshot?: BridgeSnapshotRef;
+    }
+  /** 一轮改动预采集：bridge 把本轮每个文本文件的 hunk 交给扩展，扩展读磁盘还原改前全文并持久化 */
+  | {
+      type: 'bridgeSnapshotTurn';
+      sessionId: string;
+      seq: number;
+      turn?: number;
+      cwd?: string;
+      files: BridgeSnapshotFile[];
+    }
+  /** 桥接查询：这一轮哪些文件下标已有持久化全文快照（点击快路径判断用） */
+  | { type: 'bridgeSnapshotStateQuery'; requestId: string; sessionId: string; seq: number }
+  /** 一轮快照保存完成回执（扩展 → 页面）：indices 为该轮已存快照的文件下标 */
+  | { type: 'bridgeSnapshotTurnAck'; sessionId: string; seq: number; indices: number[] }
+  /** 快照下标查询回执（扩展 → 页面） */
+  | { type: 'bridgeSnapshotStateAck'; requestId: string; sessionId: string; seq: number; indices: number[] }
   | { type: 'bridgeCopyText'; text: string; requestId: string }
   | { type: 'bridgeReadText'; requestId: string }
   | { type: 'bridgeReadTextAck'; requestId: string; ok: boolean; text?: string }
@@ -52,6 +94,8 @@ export type PanelMessage =
   | { type: 'authSubmitLaunchUrl'; url: string }
   /** 麦克风提示被用户关掉：扩展侧持久化，之后不再渲染（真机反馈：不要每次弹） */
   | { type: 'dismissMicHint' }
+  /** 外层 webview 或 DSH 页面获得焦点/被点击：用于更新最近使用的面板 */
+  | { type: 'panelFocus' }
   /** 「本轮改动」清单缓存：页面把成功的 summary 响应交给扩展保存（重启后回放） */
   | { type: 'bridgeCacheSummaryPut'; key: string; payload: unknown }
   /** 「本轮改动」清单缓存：页面请求回放（扩展查到则回 ack，payload 缺省 = 无缓存） */
@@ -149,6 +193,8 @@ const MIC_HINT_SCRIPT = `
 /** 按钮点击 → postMessage 的内联脚本（nonce 放行） */
 const BUTTON_SCRIPT = `
 const vscode = acquireVsCodeApi();
+// 面板获得焦点时通知扩展：多面板（侧边栏/编辑区）并存时用于把「添加到对话」发到最近使用的一页
+window.addEventListener('focus', () => vscode.postMessage({ type: 'panelFocus' }));
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-action]');
   if (!btn) return;
@@ -251,6 +297,21 @@ if (iframeEl) {
       }, '*');
       return;
     }
+    // 全文快照已保存 / 下标查询回执：转发给 iframe，桥接据此判断点击能否走快路径
+    if (d && d.type === 'bridgeSnapshotTurnAck' && typeof d.sessionId === 'string'
+      && typeof d.seq === 'number' && Array.isArray(d.indices)) {
+      iframeEl.contentWindow.postMessage({
+        kind: 'snapshotTurnAck', sessionId: d.sessionId, seq: d.seq, indices: d.indices,
+      }, '*');
+      return;
+    }
+    if (d && d.type === 'bridgeSnapshotStateAck' && typeof d.requestId === 'string'
+      && typeof d.sessionId === 'string' && typeof d.seq === 'number' && Array.isArray(d.indices)) {
+      iframeEl.contentWindow.postMessage({
+        kind: 'snapshotStateAck', requestId: d.requestId, sessionId: d.sessionId, seq: d.seq, indices: d.indices,
+      }, '*');
+      return;
+    }
     // 插入文件引用：转发给 iframe，由桥接把已格式化的 @引用 写进 DSH 输入框。
     // 同时转发旧字段 paths：页面里可能还跑着升级前的旧桥接（DSH 服务未重启），它只认 paths。
     if (d && d.type === 'bridgeInsertMentions' && Array.isArray(d.mentions)) {
@@ -278,6 +339,11 @@ if (iframeEl) {
       vscode.postMessage({ type: 'bridgeInsertMentionsAck', ok: d.ok === true });
       return;
     }
+    // DSH 页面内获得焦点/点击：转发给扩展，更新最近使用的面板（多面板目标选择）
+    if (d && d.kind === 'panelFocus') {
+      vscode.postMessage({ type: 'panelFocus' });
+      return;
+    }
     // v0.5.1：工作区绑定完成回执（成功/降级都算完成）：扩展侧据此停止在重渲染时重发绑定请求，
     // 失败原因一并带回，供 DSH: 复制日志 直接排查
     if (d && d.kind === 'workspaceBootstrapAck') {
@@ -299,13 +365,37 @@ if (iframeEl) {
       });
       return;
     }
-    // 打开改动：转发给扩展 → VS Code diff（优先 DSH turn 快照，退回 git HEAD）
+    // 打开改动：转发给扩展 → VS Code diff（优先持久化全文快照 → DSH turn 快照 → git HEAD）
     if (d && d.kind === 'openDiff' && typeof d.path === 'string') {
       vscode.postMessage({
         type: 'bridgeOpenDiff', path: d.path,
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
         ...(d.diff !== null && typeof d.diff === 'object' ? { diff: d.diff } : {}),
+        ...(d.snapshot !== null && typeof d.snapshot === 'object' ? { snapshot: d.snapshot } : {}),
+      });
+      return;
+    }
+    // 一轮改动全文快照预采集：转发给扩展（扩展校验形状、读磁盘还原改前全文并持久化）
+    if (d && d.kind === 'snapshotTurn' && typeof d.sessionId === 'string' && typeof d.seq === 'number' && Array.isArray(d.files)) {
+      vscode.postMessage({
+        type: 'bridgeSnapshotTurn',
+        sessionId: d.sessionId,
+        seq: d.seq,
+        ...(typeof d.turn === 'number' ? { turn: d.turn } : {}),
+        ...(typeof d.cwd === 'string' ? { cwd: d.cwd } : {}),
+        files: d.files,
+      });
+      return;
+    }
+    // 快照下标查询：点击快路径判断用（扩展只读元数据回执，不读文件内容）
+    if (d && d.kind === 'snapshotStateQuery' && typeof d.requestId === 'string'
+      && typeof d.sessionId === 'string' && typeof d.seq === 'number') {
+      vscode.postMessage({
+        type: 'bridgeSnapshotStateQuery',
+        requestId: d.requestId,
+        sessionId: d.sessionId,
+        seq: d.seq,
       });
       return;
     }
@@ -403,27 +493,39 @@ export function loadingPage(t: T, ctx: PageCtx, messageKey: MsgKey = 'panel.load
   return shell(ctx, message, '', `<div class="center"><div class="spinner"></div><p>${message}</p></div>`);
 }
 
-/** 启动失败占位页：原因 + 重试 + 查看日志 */
-export function errorPage(t: T, ctx: PageCtx, message: string): string {
+/** 占位页可选按钮：autoStart=false 时提供「连接外部实例」入口 */
+export interface PageActionOpts {
+  connectExternal?: boolean;
+}
+
+/** 需要时渲染「连接外部实例」按钮（复用 BUTTON_SCRIPT 的 data-action 转发） */
+function connectExternalButton(t: T, opts?: PageActionOpts): string {
+  return opts?.connectExternal === true
+    ? `<button data-action="connectExternal">${t('panel.connectExternal')}</button>`
+    : '';
+}
+
+/** 启动失败占位页：原因 + 重试 + 查看日志（可选连接外部实例） */
+export function errorPage(t: T, ctx: PageCtx, message: string, opts?: PageActionOpts): string {
   return shell(
     ctx,
     t('panel.errorTitle'),
     '',
     `<div class="center"><p>${t('panel.errorTitle')}</p><p>${escapeHtml(message)}</p>
 <button data-action="retry">${t('panel.retry')}</button>
-<button data-action="showLogs">${t('panel.showLogs')}</button></div>`,
+<button data-action="showLogs">${t('panel.showLogs')}</button>${connectExternalButton(t, opts)}</div>`,
   );
 }
 
-/** 服务断开占位页：重连 + 查看日志 */
-export function disconnectedPage(t: T, ctx: PageCtx): string {
+/** 服务断开占位页：重连 + 查看日志（可选连接外部实例） */
+export function disconnectedPage(t: T, ctx: PageCtx, opts?: PageActionOpts): string {
   return shell(
     ctx,
     t('panel.disconnectedTitle'),
     '',
     `<div class="center"><p>${t('panel.disconnectedTitle')}</p>
 <button data-action="reconnect">${t('panel.reconnect')}</button>
-<button data-action="showLogs">${t('panel.showLogs')}</button></div>`,
+<button data-action="showLogs">${t('panel.showLogs')}</button>${connectExternalButton(t, opts)}</div>`,
   );
 }
 
@@ -444,7 +546,53 @@ export function remoteDisabledPage(t: T, ctx: PageCtx): string {
  * 用户不会看到本页）；粘贴启动日志里的 `dsh web: …` 网址（30 天一次）即可完成登录。
  * 输入框提交经 postMessage 交给扩展（扩展负责校验与兑换，不在页面内做任何逻辑）。
  */
-export function authRequiredPage(t: T, ctx: PageCtx): string {
+export interface AuthPageOpts {
+  /** 仅当探测到宿主暴露 `<dsh-device-pairing>` 能力时才渲染设备配对区块（避免 0.2.2 宿主出现 404 按钮） */
+  pairingSupported?: boolean;
+}
+
+export function authRequiredPage(t: T, ctx: PageCtx, opts: AuthPageOpts = {}): string {
+  const pairingEnabled = opts.pairingSupported === true;
+  const pairingScript = pairingEnabled
+    ? `
+const pairBtn = document.getElementById('pair-request-btn');
+const pairCancelBtn = document.getElementById('pair-cancel-btn');
+const pairStatus = document.getElementById('pair-status');
+const pairCodeEl = document.getElementById('pair-code');
+if (pairBtn) {
+  pairBtn.addEventListener('click', () => {
+    pairBtn.disabled = true;
+    if (pairStatus) pairStatus.textContent = ${JSON.stringify(t('panel.pairRequesting'))};
+    if (pairCodeEl) pairCodeEl.style.display = 'none';
+    vscode.postMessage({ type: 'authRequestPairing' });
+  });
+}
+if (pairCancelBtn) {
+  pairCancelBtn.addEventListener('click', () => {
+    vscode.postMessage({ type: 'authCancelPairing' });
+  });
+}
+window.addEventListener('message', (event) => {
+  const msg = event.data;
+  if (!msg || msg.type !== 'pairingUpdate') return;
+  if (msg.state === 'pending') {
+    if (pairBtn) pairBtn.style.display = 'none';
+    if (pairCancelBtn) pairCancelBtn.style.display = 'inline-block';
+    if (pairStatus) pairStatus.textContent = ${JSON.stringify(t('panel.pairCodeHint'))};
+    if (pairCodeEl) {
+      const c = String(msg.code || '');
+      pairCodeEl.textContent = c.length === 8 ? c.slice(0, 4) + ' ' + c.slice(4) : c;
+      pairCodeEl.style.display = 'block';
+    }
+  } else {
+    if (pairBtn) { pairBtn.style.display = 'inline-block'; pairBtn.disabled = false; }
+    if (pairCancelBtn) pairCancelBtn.style.display = 'none';
+    if (pairCodeEl) pairCodeEl.style.display = 'none';
+    if (pairStatus) pairStatus.textContent = msg.message || '';
+  }
+});
+`
+    : '';
   const inputScript = `
 // 注意：不得再次声明 vscode 实例——公共段（BUTTON_SCRIPT）已声明过它，
 // 顶层重复声明会抛 SyntaxError 使本脚本整体失效；这里直接复用外层 vscode。
@@ -462,8 +610,19 @@ if (btn) btn.addEventListener('click', submit);
 if (input) {
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(); });
   input.focus();
-}
+}${pairingScript}
 `;
+  const pairingSection = pairingEnabled
+    ? `
+<hr style="border:none;border-top:1px solid var(--vscode-widget-border, rgba(128,128,128,0.25));margin:16px 0">
+<p style="font-weight:600;margin-bottom:4px">${t('panel.pairTitle')}</p>
+<p id="pair-status" style="font-size:12px;opacity:0.85;margin-top:0">${t('panel.pairDesc')}</p>
+<div id="pair-code" style="display:none;font-family:var(--vscode-editor-font-family, monospace);font-size:24px;font-weight:700;letter-spacing:0.15em;text-align:center;padding:10px;margin:8px 0;background:var(--vscode-editor-background);border:1px solid var(--vscode-widget-border, rgba(128,128,128,0.3));border-radius:4px"></div>
+<div style="text-align:center">
+<button id="pair-request-btn">${t('panel.pairBtn')}</button>
+<button id="pair-cancel-btn" style="display:none">${t('panel.pairCancel')}</button>
+</div>`
+    : '';
   return shell(
     ctx,
     t('panel.authTitle'),
@@ -480,20 +639,20 @@ if (input) {
 <div style="text-align:center">
 <button id="auth-submit">${t('panel.authSubmit')}</button>
 <button data-action="showLogs">${t('panel.showLogs')}</button>
-</div>
+</div>${pairingSection}
 </div>
 <script nonce="${ctx.nonce}">${inputScript}</script>`,
   );
 }
 
-/** 手动停止后的占位页 */
-export function stoppedPage(t: T, ctx: PageCtx): string {
+/** 手动停止后的占位页（可选连接外部实例） */
+export function stoppedPage(t: T, ctx: PageCtx, opts?: PageActionOpts): string {
   return shell(
     ctx,
     t('status.stopped'),
     '',
     `<div class="center"><p>${t('status.stopped')}</p>
-<button data-action="reconnect">${t('panel.reconnect')}</button></div>`,
+<button data-action="reconnect">${t('panel.reconnect')}</button>${connectExternalButton(t, opts)}</div>`,
   );
 }
 
