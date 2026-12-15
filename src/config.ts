@@ -5,6 +5,10 @@ import * as vscode from 'vscode';
 // profile 名称规则放在无 vscode 依赖的模块里（卸载钩子也要用同一份，见 src/uninstall.ts）
 import { PROFILE_NAME_PATTERN } from './bridge/profile-name';
 
+/** 扩展界面与日志语言覆盖（dsh.language：auto/en/zh-cn；非法值回退 auto） */
+export const LANGUAGES = ['auto', 'en', 'zh-cn'] as const;
+export type DshLanguage = (typeof LANGUAGES)[number];
+
 /** 用户可配置的原始值（可能缺失/非法） */
 export interface RawDshConfig {
   profile?: string;
@@ -41,6 +45,8 @@ export interface RawDshConfig {
   useEnvProxy?: boolean;
   /** 面板内网页缩放档位（dsh.panel.zoomLevel，issue #8） */
   panelZoomLevel?: number;
+  /** 显示语言覆盖（dsh.language：auto / en / zh-cn） */
+  language?: string;
 }
 
 /** 规范化后的配置（均有合法默认值） */
@@ -79,6 +85,8 @@ export interface DshConfig {
   useEnvProxy: boolean;
   /** 面板内网页缩放档位（dsh.panel.zoomLevel） */
   panelZoomLevel: number;
+  /** 显示语言覆盖（dsh.language） */
+  language: DshLanguage;
 }
 
 /** 默认配置 */
@@ -109,6 +117,8 @@ export const DEFAULTS: DshConfig = {
   useEnvProxy: false,
   // 面板缩放：默认 1（= 当前行为，零变化）
   panelZoomLevel: 1,
+  // 语言：默认 auto（跟随 VS Code 显示语言，非 zh-* 回退英文）
+  language: 'auto',
 };
 
 /** 面板缩放允许的范围（issue #8）：0.5–1.5 之间的任意数值都接受，用于"自定义缩放"。
@@ -300,12 +310,23 @@ export function normalizeConfig(raw: RawDshConfig): { config: DshConfig; errors:
     panelZoomLevel = raw.panelZoomLevel;
   }
 
+  // language（dsh.language）：只接受 auto / en / zh-cn，非法值记错误并回退 auto
+  let language: DshLanguage;
+  if (raw.language === undefined) {
+    language = DEFAULTS.language;
+  } else if (typeof raw.language !== 'string' || !LANGUAGES.includes(raw.language as DshLanguage)) {
+    errors.push(`dsh.language must be one of ${LANGUAGES.join(' / ')}, got ${JSON.stringify(raw.language)}`);
+    language = DEFAULTS.language;
+  } else {
+    language = raw.language as DshLanguage;
+  }
+
   return {
     config: {
       profile, launchPreference, desktopCommandPath,
       host, port, autoStart, stopOnExit, extraArgs, bridgeEnabled, workspaceRootIndex, workspaceAutoOpen,
       silenceWarning, executablePath, openInBrowser, remoteEnabled, imageFallback,
-      startTimeoutMs, env, useEnvProxy, panelZoomLevel,
+      startTimeoutMs, env, useEnvProxy, panelZoomLevel, language,
     },
     errors,
   };
@@ -357,5 +378,6 @@ export function readConfig(): { config: DshConfig; errors: string[] } {
     env: ws.get<Record<string, string>>('env'),
     useEnvProxy: ws.get<boolean>('useEnvProxy'),
     panelZoomLevel: ws.get<number>('panel.zoomLevel'),
+    language: ws.get<string>('language'),
   });
 }

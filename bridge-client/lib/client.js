@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     // —— 握手状态 ——
     let bridgeToken = ""; // 父页面下发的握手 token；未握手前为空，不激活任何拦截
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "0.5.2";
+    const BRIDGE_VERSION = "0.5.4";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -427,13 +427,14 @@ window.__ModuleLoader__.load({
         s.className = "dsh-bridge-sep";
         return s;
       };
-      // 复制/粘贴/剪切/全选 + 撤销/重做（顺序与系统菜单惯例一致）
-      menuCopyBtn = mkBtn("复制", "copy");
-      menuPasteBtn = mkBtn("粘贴", "paste");
-      menuCutBtn = mkBtn("剪切", "cut");
-      const menuSelectAllBtn = mkBtn("全选", "selectAll");
-      menuUndoBtn = mkBtn("撤销", "undo");
-      menuRedoBtn = mkBtn("重做", "redo");
+      // 复制/粘贴/剪切/全选 + 撤销/重做（按浏览器语言自动切换中/英文）
+      const isZh = typeof navigator !== "undefined" && typeof navigator.language === "string" && navigator.language.toLowerCase().startsWith("zh");
+      menuCopyBtn = mkBtn(isZh ? "复制" : "Copy", "copy");
+      menuPasteBtn = mkBtn(isZh ? "粘贴" : "Paste", "paste");
+      menuCutBtn = mkBtn(isZh ? "剪切" : "Cut", "cut");
+      const menuSelectAllBtn = mkBtn(isZh ? "全选" : "Select All", "selectAll");
+      menuUndoBtn = mkBtn(isZh ? "撤销" : "Undo", "undo");
+      menuRedoBtn = mkBtn(isZh ? "重做" : "Redo", "redo");
       menuEl.append(menuCopyBtn, menuPasteBtn, menuCutBtn, menuSelectAllBtn, sep(), menuUndoBtn, menuRedoBtn);
       document.body.append(menuEl);
       // 菜单自身点击不冒泡到"关闭菜单"的全局监听
@@ -492,9 +493,24 @@ window.__ModuleLoader__.load({
       postPathMessage(filePath, buildOpenDiffMessage);
     }
 
-    /** 带上 DSH 的 turn 快照比较（{before, after, hunks, coarse}）一起转发 */
-    function postOpenDiffWith(filePath, diff) {
-      postPathMessage(filePath, (path, cwd, missReason) => buildOpenDiffMessage(path, cwd, missReason, diff));
+    /** 带上 DSH 的 turn 快照比较（{before, after, hunks, coarse}）与轮次坐标一起转发 */
+    function postOpenDiffWith(filePath, diff, snapshot) {
+      postPathMessage(filePath, (path, cwd, missReason) => buildOpenDiffMessage(path, cwd, missReason, diff, snapshot));
+    }
+
+    /** 点击目标所在的会话轮次（DSH ChatNodeSeat 上的 data-chat-turn，或 turn tail 的 data-turn-tail）；取不到返回 undefined */
+    function readChatTurn(target) {
+      try {
+        if (typeof target.closest !== "function") return undefined;
+        const node = target.closest("[data-chat-turn]") || target.closest("[data-turn-tail]");
+        if (node === null || node === undefined || typeof node.getAttribute !== "function") return undefined;
+        const raw = node.getAttribute("data-chat-turn") || node.getAttribute("data-turn-tail");
+        if (typeof raw !== "string" || !/^\d+$/.test(raw)) return undefined;
+        const turn = Number(raw);
+        return Number.isInteger(turn) ? turn : undefined;
+      } catch {
+        return undefined;
+      }
     }
 
     // 按 id 取元素（ChangedFiles 卡片的文件绝对路径放在 aria-describedby 指向的 span 里）；
@@ -544,7 +560,7 @@ window.__ModuleLoader__.load({
             const toolName = toolRow !== null && toolRow !== undefined && typeof toolRow.getAttribute === "function"
               ? toolRow.getAttribute("data-tool")
               : "";
-            if (isFileMutationTool(toolName)) void openChangedEntry(path);
+            if (isFileMutationTool(toolName)) void openChangedEntry(path, readChatTurn(target));
             else postOpenFile(path);
             return;
           }
@@ -559,7 +575,7 @@ window.__ModuleLoader__.load({
           if (changedPath !== null && changedPath !== "") {
             e.preventDefault();
             e.stopPropagation();
-            void openChangedEntry(changedPath);
+            void openChangedEntry(changedPath, readChatTurn(target));
             return;
           }
         }
@@ -653,6 +669,23 @@ window.__ModuleLoader__.load({
         if (pending) {
           summaryCachePending.delete(d.requestId);
           pending(d.payload === undefined ? null : d.payload);
+        }
+        return;
+      }
+      // 全文快照保存完成回执：记住已存快照的下标，之后点击走快路径（不再向 Host 取 diff）
+      if (d.kind === "snapshotTurnAck" && typeof d.sessionId === "string" && Number.isInteger(d.seq) && Array.isArray(d.indices)) {
+        noteSnapshotIndices(d.sessionId, d.seq, d.indices);
+        return;
+      }
+      // 全文快照下标查询回执
+      if (d.kind === "snapshotStateAck" && typeof d.requestId === "string") {
+        const timer = snapshotQueryTimers.get(d.requestId);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          snapshotQueryTimers.delete(d.requestId);
+        }
+        if (typeof d.sessionId === "string" && Number.isInteger(d.seq) && Array.isArray(d.indices)) {
+          noteSnapshotIndices(d.sessionId, d.seq, d.indices);
         }
         return;
       }
@@ -845,9 +878,57 @@ window.__ModuleLoader__.load({
     let summaryCacheCounter = 0;
     // 最近拿到的 summary 清单（内存，只服务当前页面）：点击时用来定位文件 index，
     // 再向 Host 取 DSH 的 turn 快照 diff（/api/changes.diff），把「本轮改了什么」原样搬进 VS Code。
-    const recentSummaries = new Map(); // sessionId -> [{ seq, files }]（最新在前，最多 20 条）
+    // 0.3.0 起 summary 还带 cwd / turn；turn 用于按点击所在的会话轮次精确定位。
+    const recentSummaries = new Map(); // sessionId -> [{ seq, turn, cwd, files }]（最新在前，最多 20 条）
     const MAX_RECENT_SUMMARIES = 20;
     const MAX_TURN_DIFF_LINES = 20000;
+    // 一轮改动最多预取多少个文件的 diff 用于全文快照（避免超大回合一次打 500 个请求）
+    const MAX_SNAPSHOT_FILES = 100;
+    // 一轮快照所有 hunk 的总行数上限（超大回合直接少采，避免消息体积失控）
+    const MAX_SNAPSHOT_LINES = 100000;
+    // 本页面里已经为哪些轮次发起过快照采集（避免重复抓 diff）
+    const snapshotCaptureStarted = new Set();
+    // 扩展侧已确认存在全文快照的文件坐标（sessionId:seq:index）：点击时走快路径，
+    // 不再向 DSH Host 请求 /api/changes.diff（Host 按需计算 diff，往返通常要几百毫秒）。
+    const snapshotKnown = new Set();
+    const snapshotQueryTimers = new Map();
+    let snapshotQueryCounter = 0;
+
+    function snapshotKey(sessionId, seq, index) {
+      return sessionId + ":" + seq + ":" + index;
+    }
+
+    /** 记录扩展确认存在的快照下标（来自 snapshotTurnAck / snapshotStateAck） */
+    function noteSnapshotIndices(sessionId, seq, indices) {
+      if (typeof sessionId !== "string" || sessionId === "" || !Number.isInteger(seq) || !Array.isArray(indices)) return;
+      for (const index of indices) {
+        if (Number.isInteger(index) && index >= 0) snapshotKnown.add(snapshotKey(sessionId, seq, index));
+      }
+    }
+
+    function isSnapshotKnown(ref) {
+      return ref !== null && ref !== undefined && snapshotKnown.has(snapshotKey(ref.sessionId, ref.seq, ref.index));
+    }
+
+    /** 问扩展：这一轮哪些文件下标已经有持久化全文快照（异步、失败无害：点击时退回慢路径） */
+    function querySnapshotState(sessionId, seq, fileCount) {
+      if (typeof sessionId !== "string" || sessionId === "" || !Number.isInteger(seq)) return;
+      const requestId = "snapq-" + (++snapshotQueryCounter) + "-" + Date.now();
+      const timer = setTimeout(() => snapshotQueryTimers.delete(requestId), 3000);
+      snapshotQueryTimers.set(requestId, timer);
+      try {
+        parent.postMessage({
+          kind: "snapshotStateQuery",
+          requestId,
+          sessionId,
+          seq,
+          ...(Number.isInteger(fileCount) && fileCount > 0 ? { fileCount } : {}),
+        }, "*");
+      } catch {
+        clearTimeout(timer);
+        snapshotQueryTimers.delete(requestId);
+      }
+    }
 
     /** 只认 GET api/changes.summary?sessionId=…&seq=…，返回缓存键与坐标 */
     function changesSummaryCoords(input) {
@@ -873,7 +954,12 @@ window.__ModuleLoader__.load({
         recentSummaries.set(sessionId, records);
       }
       const at = records.findIndex((record) => record.seq === seq);
-      const entry = { seq, files: summary.files };
+      const entry = {
+        seq,
+        turn: Number.isInteger(summary.turn) ? summary.turn : undefined,
+        cwd: typeof summary.cwd === "string" && summary.cwd !== "" ? summary.cwd : undefined,
+        files: summary.files,
+      };
       if (at >= 0) records[at] = entry;
       else records.unshift(entry);
       if (records.length > MAX_RECENT_SUMMARIES) records.length = MAX_RECENT_SUMMARIES;
@@ -898,8 +984,64 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** 按点击的文件路径在当前会话最近几轮清单里定位坐标，再取 turn 快照比较 */
-    async function loadTurnDiff(filePath) {
+    /** 当前会话 cwd：优先 summary.cwd（0.3.0），老版本退回会话服务查询 */
+    function summaryCwdFor(summary, sessionId) {
+      if (typeof summary.cwd === "string" && summary.cwd !== "") return summary.cwd;
+      try {
+        return resolveSessionCwd(dshCtx, sessionId);
+      } catch {
+        return undefined;
+      }
+    }
+
+    /**
+     * 轮次结束时（summary 首次成功拿到）把每个文本文件的 diff 与当前磁盘内容交给扩展侧：
+     * 扩展用「磁盘 + 反向套 hunk」还原改前全文后持久化。之后即使文件被还原/提交/DSH 重启，
+     * 点击历史卡片仍能看到当时的 diff（与 VS Code Chat 的 checkpoint 快照同理）。
+     */
+    async function captureTurnSnapshot(sessionId, seq, summary) {
+      try {
+        if (typeof sessionId !== "string" || sessionId === "") return;
+        if (!Array.isArray(summary.files) || summary.files.length === 0) return;
+        const key = sessionId + ":" + seq;
+        if (snapshotCaptureStarted.has(key)) return;
+        snapshotCaptureStarted.add(key);
+        const cwd = summaryCwdFor(summary, sessionId);
+        const files = [];
+        const limit = Math.min(summary.files.length, MAX_SNAPSHOT_FILES);
+        let totalLines = 0;
+        for (let index = 0; index < limit; index += 1) {
+          const file = summary.files[index];
+          if (file === null || typeof file !== "object" || typeof file.path !== "string") continue;
+          const diff = await fetchChangesDiff(sessionId, seq, index);
+          if (diff === null) continue; // 二进制 / 过大 / 取不到：不收藏
+          let lines = 0;
+          for (const hunk of diff.hunks) lines += hunk.lines.length;
+          if (totalLines + lines > MAX_SNAPSHOT_LINES) break;
+          totalLines += lines;
+          files.push({
+            index,
+            path: file.path,
+            display: typeof file.display === "string" ? file.display : file.path,
+            diff,
+          });
+        }
+        if (files.length === 0) return;
+        parent.postMessage({
+          kind: "snapshotTurn",
+          sessionId,
+          seq,
+          ...(Number.isInteger(summary.turn) ? { turn: summary.turn } : {}),
+          ...(typeof cwd === "string" && cwd !== "" ? { cwd } : {}),
+          files,
+        }, "*");
+      } catch {
+        /* 快照失败不影响页面本身 */
+      }
+    }
+
+    /** 按点击路径 + 点击所在轮次定位文件坐标；没有精确轮次时退回「含该路径的最近一轮」 */
+    async function locateTurnEntry(filePath, turn) {
       const sessionId = lastSeenSessionId;
       if (sessionId === "") return null;
       const records = recentSummaries.get(sessionId);
@@ -910,24 +1052,50 @@ window.__ModuleLoader__.load({
       } catch {
         cwd = undefined;
       }
-      const wanted = resolveWorkspacePath(filePath, cwd);
-      for (const record of records) {
+      const ordered = [];
+      if (turn !== undefined) {
+        for (const record of records) if (record.turn === turn) ordered.push(record);
+      }
+      for (const record of records) if (!ordered.includes(record)) ordered.push(record);
+      const samePath = (file, record) => {
+        for (const base of [cwd, record.cwd, undefined]) {
+          if (sameWorkspacePath(resolveWorkspacePath(file.path, base), resolveWorkspacePath(filePath, base))) return true;
+        }
+        return false;
+      };
+      for (const record of ordered) {
         for (let index = 0; index < record.files.length; index += 1) {
           const file = record.files[index];
           if (file === null || typeof file !== "object") continue;
-          if (!sameWorkspacePath(resolveWorkspacePath(file.path, cwd), wanted)) continue;
-          const diff = await fetchChangesDiff(sessionId, record.seq, index);
-          if (diff !== null) return diff;
+          if (!samePath(file, record)) continue;
+          return {
+            sessionId,
+            seq: record.seq,
+            index,
+            ...(Number.isInteger(record.turn) ? { turn: record.turn } : {}),
+          };
         }
       }
       return null;
     }
 
-    /** 先试 DSH 的 turn 快照（忠实反映卡片里的 +N -M，即使改动已提交），拿不到再退回 git 基线 */
-    async function openChangedEntry(filePath) {
-      const diff = await loadTurnDiff(filePath);
-      if (diff !== null) postOpenDiffWith(filePath, diff);
-      else postOpenDiff(filePath);
+    /**
+     * 点击改动卡片 / 修改类工具行：定位轮次坐标。
+     * 若扩展已确认这轮该文件有持久化全文快照 → 直接带坐标转发（快路径，不请求 Host）；
+     * 否则才取 Host 的 diff 作为回退（之后仍会尝试全文快照，再退回 git 基线）。
+     */
+    async function openChangedEntry(filePath, turn) {
+      const ref = await locateTurnEntry(filePath, turn);
+      if (ref === null) {
+        postOpenDiff(filePath);
+        return;
+      }
+      if (isSnapshotKnown(ref)) {
+        postOpenDiffWith(filePath, undefined, ref);
+        return;
+      }
+      const diff = await fetchChangesDiff(ref.sessionId, ref.seq, ref.index);
+      postOpenDiffWith(filePath, diff, ref);
     }
 
     /** 向扩展宿主取缓存；超时/无缓存解析为 null（不阻塞页面原有的 404 路径） */
@@ -978,7 +1146,12 @@ window.__ModuleLoader__.load({
           // 网络层失败也尝试回放缓存（重启后 Host 短暂不可达时卡片不至于闪没）
           if (summary !== null && isGet) {
             const cached = await cacheSummaryGet(summary.key);
-            if (cached !== null) return cachedSummaryResponse(cached);
+            if (cached !== null) {
+              if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
+              rememberChangesSummary(summary.sessionId, summary.seq, cached);
+              querySnapshotState(summary.sessionId, summary.seq, Array.isArray(cached.files) ? cached.files.length : 0);
+              return cachedSummaryResponse(cached);
+            }
           }
           throw err;
         }
@@ -992,12 +1165,21 @@ window.__ModuleLoader__.load({
                 if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
                 cacheSummaryPut(summary.key, value);
                 rememberChangesSummary(summary.sessionId, summary.seq, value);
+                // 问扩展这一轮是否已有快照（重开页面/重启后点击也能走快路径）
+                querySnapshotState(summary.sessionId, summary.seq, Array.isArray(value.files) ? value.files.length : 0);
+                // 回合刚结束、Host 快照还在：立刻抓齐本轮全文快照交给扩展持久化（之后还原/提交/重启都还能看）
+                void captureTurnSnapshot(summary.sessionId, summary.seq, value);
               }
             }).catch(() => {});
           } else {
             // Host 已经不认这次 summary（重启/会话释放）：用缓存合成 200 响应
             const cached = await cacheSummaryGet(summary.key);
-            if (cached !== null) return cachedSummaryResponse(cached);
+            if (cached !== null) {
+              if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
+              rememberChangesSummary(summary.sessionId, summary.seq, cached);
+              querySnapshotState(summary.sessionId, summary.seq, Array.isArray(cached.files) ? cached.files.length : 0);
+              return cachedSummaryResponse(cached);
+            }
           }
         }
         try {
@@ -1182,6 +1364,21 @@ window.__ModuleLoader__.load({
     window.addEventListener("message", onParentMessage);
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("contextmenu", onContextMenu, true);
+    // 通知父页面用户正在操作当前 DSH 页面：侧边栏与编辑区多面板并存时，
+    // 扩展据此把右键「添加到对话」写入最近使用的一页（修复侧边栏操作误开新页面）。
+    let lastPanelFocusPost = 0;
+    const notifyPanelFocus = () => {
+      const now = Date.now();
+      if (now - lastPanelFocusPost < 200) return;
+      lastPanelFocusPost = now;
+      try {
+        parent.postMessage({ kind: "panelFocus" }, "*");
+      } catch (err) {
+        // 父页面不可达（独立浏览器打开）时忽略
+      }
+    };
+    window.addEventListener("focus", notifyPanelFocus);
+    document.addEventListener("pointerdown", notifyPanelFocus, true);
     // 点击菜单外任意处／滚动／窗口失焦时收起自定义菜单
     document.addEventListener("pointerdown", (e) => {
       if (menuEl && !menuEl.contains(e.target)) hideMenu();

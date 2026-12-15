@@ -449,17 +449,22 @@ function isBridgeUsable(bridgeDir: string, fs: InstallerFs, wantVersion: string,
       }
     }
     if (sourceDir) {
-      let wantClient: string;
-      try {
-        wantClient = fs.readFile(join(sourceDir, 'lib', 'client.js'));
-      } catch {
-        return true; // 随附源不可读：退回版本判定，避免误重装
+      // 客户端与 host 侧文件都可能随修复更新：只要随附源存在对应文件就按字节比对；
+      // 源文件不可读时退回「该项不判定」，避免因打包缺文件误触发重装。
+      for (const name of ['client.js', 'index.js']) {
+        let want: string;
+        try {
+          want = fs.readFile(join(sourceDir, 'lib', name));
+        } catch {
+          continue;
+        }
+        try {
+          if (fs.readFile(join(bridgeDir, 'lib', name)) !== want) return false;
+        } catch {
+          return false; // 已装文件不可读 → 坏包/旧结构 → 重装
+        }
       }
-      try {
-        return fs.readFile(join(bridgeDir, 'lib', 'client.js')) === wantClient;
-      } catch {
-        return false; // 已装 client.js 不可读 → 坏包/旧结构 → 重装
-      }
+      return true;
     }
     return true;
   } catch {

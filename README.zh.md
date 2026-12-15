@@ -133,13 +133,14 @@ npm run package        # 产出 dsh-vscode.vsix
 
 *Bilibili 59 秒演示：[BV1p8bD6dE18](https://www.bilibili.com/video/BV1p8bD6dE18)*
 
-## 🆕 0.5.2 新特性
+## 🆕 0.5.4 新特性
 
-- **将所选内容添加到 DSH**——编辑器里选中代码后右键「将所选内容添加到 DSH 中」，输入框得到 `@路径: 10~20`。行号只是提示，`@` 部分仍是普通文件引用，点击可打开文件。
-- **「本轮改动」卡片打开真正的 diff**——点单文件卡片头或卡内某一行文件，用 VS Code diff 打开；优先用 DSH 的 turn 快照（忠实反映卡片里的 +N/-M，改动已提交也看得到），取不到再对照 git `HEAD`。多文件卡头仍打开 DSH 自带的整轮 review；DSH 重启后卡片仍在历史里保留。
-- **工具行文件链接在 VS Code 打开**——聊天/轨迹工具记录里的文件名不再走 DSH 预览，直接打开编辑器；`write` / `edit` / `apply_patch` 行打开同一套 diff，只读工具直接打开文件。
-- **`mailto:` 不再让面板空白**——邮件等外部协议交给 `vscode.env.openExternal`；未知协议一律拦截，不再让 webview 自己导航。
-- **更严格的本地代理**——入站请求的 `Host` 必须是代理自身回环地址（带 `Origin` 时还需同源），随机网页无法再驱动 DSH 会话。
+- **连接外部实例**——关闭 `dsh.autoStart` 后，失败/停止占位页提供「连接外部实例」按钮（也可运行 `DSH: 连接外部实例`）：输入 `host:port` 或启动网址，插件切换到该运行中的 DSH，不启动子进程；从插件自启服务切换时会先停掉旧子进程。
+- **自动清理登录记录**——激活时（以及运行 `DSH: 清理登录记录`）检查 DSH Desktop 的 `Network/Cookies` 数据库；环回 `dsh-auth-*` Cookie 超过阈值时先备份数据库，再保留最新一条并删除其余匹配 Cookie；其他 Cookie 与 DSH 凭据不会被改动。需要 VS Code 运行时内置 `node:sqlite`，不支持时安全跳过。
+- **识别 DSH Desktop 0.3 版本**——Desktop 不再提供散落的 `package.json` 时，环境信息头改为从 `app.asar` 内的包清单读取 DSH 版本，不再显示「未知」。
+- **更可靠的启动与超时处理**——启动超时后先释放子进程再允许重试，双面板并发启动共享同一个首启过程；探测同时识别设备配对标记与 `--public-url` 跳转，不改变用户配置的 host/port。
+- **外部服务文档说明**——补充关闭自动启动后如何连接外部 DSH 实例，并同步登录页排查步骤与新的探测行为。
+- **右键「添加到对话」选择正确的面板**——侧边栏对话打开时，添加文件、文件夹或编辑器选区会写入当前可见且最近使用的 DSH 面板，不再额外打开页面版 DSH；隐藏标签页不会抢占目标。
 
 ## 🕹 命令
 
@@ -157,6 +158,8 @@ npm run package        # 产出 dsh-vscode.vsix
 | `DSH: 在浏览器中打开` | 在系统浏览器打开 DSH 页面 |
 | `DSH: 重启服务` | 重启插件管理的服务 |
 | `DSH: 停止服务` | 停止插件启动的服务 |
+| `DSH: 连接外部实例` | 连接运行中的外部 DSH 实例（关闭 `dsh.autoStart` 时失败页也会提供入口） |
+| `DSH: 清理登录记录` | 保留 DSH Desktop profile 中最新的本地 `dsh-auth-*` Cookie，删除其余匹配记录（清理前先备份数据库） |
 | `DSH: 复制网址` | 复制 DSH 页面地址 |
 | `DSH: 查看日志` | 打开 DSH 日志输出通道 |
 | `DSH: 复制日志` | 复制完整日志（环境信息 + 服务日志），用于问题报告 |
@@ -222,7 +225,7 @@ DSH ≥ 0.1.2 需要浏览器会话。插件启动的服务会自动登录；在
 | `dsh.desktopCommandPath` | 空 | Desktop 命令的绝对路径；空则自动探测（也会查 PATH） |
 | `dsh.host` | `127.0.0.1` | 服务地址（仅回环） |
 | `dsh.port` | `3080` | 期望端口（探测与启动共用） |
-| `dsh.autoStart` | `true` | 服务未运行时自动启动 |
+| `dsh.autoStart` | `true` | 服务未运行时自动启动；关闭后可用 `DSH: 连接外部实例` 连接到已有服务 |
 | `dsh.stopOnExit` | `true` | 关闭最后一个窗口时停止插件启动的服务 |
 | `dsh.extraArgs` | `[]` | 追加给 `dsh web` 的额外参数 |
 | `dsh.executablePath` | 空 | `dsh` 可执行文件绝对路径（Windows 为 `dsh.cmd`） |
@@ -233,6 +236,7 @@ DSH ≥ 0.1.2 需要浏览器会话。插件启动的服务会自动登录；在
 | `dsh.env` | `{}` | 注入 DSH 子进程的额外环境变量 |
 | `dsh.useEnvProxy` | `false` | 给子进程的 `NODE_OPTIONS` 追加 `--use-env-proxy` |
 | `dsh.panel.zoomLevel` | `1` | 内嵌页面缩放，0.5–1.5 |
+| `dsh.language` | `'auto'` | 扩展日志、状态栏与面板提示的显示语言（`auto` / `en` / `zh-cn`） |
 | `dsh.workspaceRootIndex` | `0` | 多根工作区：用第几个根作为 `dsh web` 的工作目录 |
 | `dsh.workspace.autoOpen` | `true` | 新开的 DSH 标签页、或打开的 DSH 侧边栏，自动切到当前 VS Code 工作区并在其中打开（复用）空白会话；重载恢复的编辑区标签页不受影响 |
 | `dsh.bridge.enabled` | `true` | 启用编辑器桥接（文件链接、剪贴板、撤销/重做、图片） |
@@ -288,7 +292,7 @@ dsh web: http://127.0.0.1:3080/?token=<one-time token>
 
 ```bash
 npm install
-npm run test          # 413 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
+npm run test          # 479 个单元/集成测试（含真实 dsh web 全流程：服务生命周期、鉴权会话）
 npm run compile       # 构建 out/extension.js
 npm run watch         # 监听构建
 npm run typecheck     # 类型检查
@@ -306,7 +310,7 @@ npm run package       # 打包 .vsix
 - **从资源管理器 Shift+拖拽（VS Code 上游问题）**：自 1.140 起，资源管理器拖拽不再向 webview 投递 `dragenter`/`dragover`/`drop`（[microsoft/vscode#339278](https://github.com/microsoft/vscode/issues/339278)）。请从系统文件管理器拖入，或在输入框里输入 `@`。跟踪于 [issue #37](https://github.com/Fengze233/dsh-vscode/issues/37)。
 - **面板内无法使用麦克风**：VS Code 的 webview iframe 没有委托 `microphone`，DSH 的语音输入在面板里不可用；需要语音时用 `DSH: 在浏览器中打开`。
 - **图片降级需要工作区文件夹**：图片缓存在工作区根下；没有打开文件夹时该能力不可用。
-- **外部启动的 DSH（≥ 0.1.2）**：插件读不到别的进程的日志，首次登录需要粘贴一次启动网址（之后最长 30 天）。
+- **外部启动的 DSH（≥ 0.1.2）**：profile 中装有本扩展的桥接插件时，其 Host 侧会自动把当前登录网址写入 `$DSH_HOME/.vscode-launch-url-<port>.json`（权限 0600），扩展无需粘贴即可自动登录；未安装桥接时粘贴一次启动网址即可（之后最长 30 天），`--public-url` 公网地址会自动改写到本地目标。
 
 ## 🌐 社区
 

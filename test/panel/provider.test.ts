@@ -1,7 +1,7 @@
 // test/panel/provider.test.ts — 面板 provider 的重渲染入口与消息路由
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DshPanelProvider } from '../../src/panel/provider';
+import { DshPanelProvider, selectChatTarget } from '../../src/panel/provider';
 import { initI18n, t } from '../../src/i18n';
 import * as vscodeStub from '../vscode-stub';
 
@@ -64,6 +64,32 @@ test('refreshContextBar 重渲染并让新的缩放档位即时生效', () => {
 test('未打开面板时 refreshContextBar 安全返回(不抛异常)', () => {
   const provider = new DshPanelProvider(fakeManager() as never);
   provider.refreshContextBar(); // 无 view：内部判空直接返回
+});
+
+test('issue #61：autoStart 关闭的失败页渲染连接按钮，点击后调用 dsh.connectExternal', async (t) => {
+  initI18n('en');
+  const manager = {
+    ...fakeManager(),
+    getSnapshot: () => ({ state: 'failed', url: null, error: 'err.notRunning', errorVars: null, owned: false }),
+  };
+  let called = false;
+  t.mock.method(vscodeStub.commands, 'executeCommand', async (...args: unknown[]) => {
+    if (args[0] === 'dsh.connectExternal') called = true;
+    return undefined;
+  });
+  const provider = new DshPanelProvider(
+    manager as never,
+    undefined, undefined,
+    () => '/proj', () => true, () => false,
+    async (u) => u, () => true,
+    { autoStart: () => false },
+  );
+  const view = fakeView();
+  provider.resolveWebviewView(view as never);
+  assert.ok(view.webview.html.includes('data-action="connectExternal"'));
+  view.fire({ type: 'connectExternal' });
+  await Promise.resolve();
+  assert.equal(called, true);
 });
 
 // 文案回归：点击「停止服务」后 manager 进入 stopping，面板不能仍显示「正在启动」。
@@ -235,4 +261,54 @@ test('insertMentions 在没有绑定 webview 时直接返回 false', async () =>
     {},
   );
   assert.equal(await provider.insertMentions(['@src/a.ts']), false);
+});
+
+test('selectChatTarget：只选可见面板，并优先最近使用的一页', (t) => {
+  let now = 1_000;
+  t.mock.method(Date, 'now', () => now);
+  const sidebar = new DshPanelProvider(fakeManager() as never);
+  const editor = new DshPanelProvider(fakeManager() as never);
+
+  assert.equal(selectChatTarget([sidebar, editor]), null, '都不可见时不能选中任何面板');
+
+  sidebar.setSurfaceVisible(true);
+  assert.equal(selectChatTarget([sidebar, editor]), sidebar, '只有侧边栏可见时应选侧边栏');
+
+  editor.setSurfaceVisible(true); // 同一时间戳：数组靠后的编辑区面板优先
+  assert.equal(selectChatTarget([sidebar, editor]), editor);
+
+  now = 2_000;
+  sidebar.markActive();
+  assert.equal(selectChatTarget([sidebar, editor]), sidebar, '最近操作过的侧边栏应胜出');
+
+  editor.setSurfaceVisible(false);
+  assert.equal(selectChatTarget([sidebar, editor]), sidebar, '不可见的编辑区不能抢目标');
+});
+
+test('侧边栏可见性与 panelFocus 消息都会更新最近活跃时间', (t) => {
+  let now = 1_000;
+  t.mock.method(Date, 'now', () => now);
+  const provider = new DshPanelProvider(fakeManager() as never);
+  const view = fakeView() as ReturnType<typeof fakeView> & {
+    visible: boolean;
+    onDidChangeVisibility: (cb: () => void) => { dispose: () => void };
+  };
+  view.visible = false;
+  let visibilityChanged: (() => void) | undefined;
+  view.onDidChangeVisibility = (cb: () => void) => {
+    visibilityChanged = cb;
+    return { dispose: () => {} };
+  };
+
+  provider.resolveWebviewView(view as never);
+  assert.equal(provider.isSurfaceVisible(), false, '隐藏视图不应作为目标');
+
+  view.visible = true;
+  visibilityChanged?.();
+  assert.equal(provider.isSurfaceVisible(), true);
+  assert.equal(provider.getLastActiveAt(), 1_000);
+
+  now = 2_000;
+  view.fire({ type: 'panelFocus' });
+  assert.equal(provider.getLastActiveAt(), 2_000, '页面获得焦点应刷新活跃时间');
 });

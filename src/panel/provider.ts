@@ -5,6 +5,7 @@ import * as nodeFs from 'node:fs/promises';
 import { ServiceManager } from '../service/manager';
 import { handleBridgeMessage } from '../bridge/host';
 import { readGitOriginal } from '../bridge/git-original';
+import type { SnapshotFile, SnapshotTurnInput } from '../bridge/changes-snapshots';
 import { classifyRemote, toLocalhostUrl, type RemoteKind } from '../remote';
 import { t } from '../i18n';
 import {
@@ -30,6 +31,14 @@ export interface PanelProviderUiOpts {
   frameBaseOverride?: () => string | null;
   /** 「需要登录」页提交启动网址的回调（扩展校验并兑换） */
   onAuthUrlSubmit?: (url: string) => void;
+  /** 当前运行中的 DSH 宿主是否暴露 `<dsh-device-pairing>` 能力（未探测到时隐藏配对入口） */
+  pairingSupported?: () => boolean;
+  /** 发起设备配对请求（DSH >=0.2.3-alpha.2 / 0.3.0） */
+  onPairingRequest?: () => void;
+  /** 取消设备配对请求 */
+  onPairingCancel?: () => void;
+  /** 自动启动开关 getter（issue #61：autoStart=false 时占位页显示「连接外部实例」按钮） */
+  autoStart?: () => boolean;
   /** 面板缩放 getter（dsh.panel.zoomLevel，issue #8；缺省 1 = 不缩放） */
   zoomLevel?: () => number;
   /** 是否渲染「面板内无法使用麦克风」提示（false = 用户已永久关闭） */
@@ -62,6 +71,16 @@ export interface PanelProviderUiOpts {
     get(key: string): unknown | undefined;
     put(key: string, payload: unknown): Thenable<void>;
   };
+  /**
+   * 每轮改动全文快照（持久化，内容寻址）：回合结束时保存改前/改后全文，
+   * 点击历史卡片时直接读快照开 diff——不依赖当前磁盘、git 或 DSH 进程（类比 VS Code Chat checkpoint）。
+   */
+  changesSnapshots?: {
+    saveTurn(turn: SnapshotTurnInput): Thenable<void>;
+    findByCoordinates(sessionId: string, seq: number, index: number): Thenable<SnapshotFile | null>;
+    /** 该轮已存快照的文件下标（只读元数据） */
+    indicesOf(sessionId: string, seq: number): Thenable<number[]>;
+  };
 }
 
 export class DshPanelProvider implements vscode.WebviewViewProvider {
@@ -87,6 +106,12 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   private workspaceBootstrapRequested = false;
   /** 等待绑定完成回执的 resolver（超时由等待方自行解除） */
   private bootstrapWaiters: Array<() => void> = [];
+  /** 侧边栏宿主（用于判断当前面板是否可见；编辑区面板由扩展入口设置可见性） */
+  private sidebarView: vscode.WebviewView | null = null;
+  /** 当前宿主是否可见：只有可见面板才会成为「添加到对话」的目标 */
+  private surfaceVisible = false;
+  /** 最近一次用户交互/可见时间：多个面板同时可见时据此选择最近使用的一个 */
+  private lastActiveAt = 0;
 
   /**
    * @param manager 服务管理器（面板与服务状态联动）
@@ -168,8 +193,55 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     void this.handleStateChange();
   }
 
+  /** 向当前已挂载的 webview 推送设备配对状态更新 */
+  postPairingUpdate(payload: { state: 'pending' | 'idle' | 'error'; code?: string; message?: string }): void {
+    void this.webview?.postMessage({ type: 'pairingUpdate', ...payload });
+  }
+
   resolveWebviewView(view: vscode.WebviewView): void {
+    this.sidebarView = view;
+    this.surfaceVisible = view.visible !== false;
+    if (typeof view.onDidChangeVisibility === 'function') {
+      view.onDidChangeVisibility(() => {
+        this.surfaceVisible = view.visible === true;
+        if (this.surfaceVisible) this.markActive();
+      });
+    }
+    if (typeof view.onDidDispose === 'function') {
+      view.onDidDispose(() => {
+        if (this.sidebarView === view) this.sidebarView = null;
+        this.surfaceVisible = false;
+      });
+    }
+    if (this.surfaceVisible) this.markActive();
     this.resolveWebview(view.webview);
+  }
+
+  /**
+   * 更新编辑区面板的可见/激活状态（由扩展入口在面板激活态变化时调用）。
+   */
+  setSurfaceVisible(visible: boolean): void {
+    if (this.surfaceVisible === visible) {
+      if (visible) this.markActive();
+      return;
+    }
+    this.surfaceVisible = visible;
+    if (visible) this.markActive();
+  }
+
+  /** 当前宿主是否可见：隐藏的面板不能作为「添加到对话」的目标 */
+  isSurfaceVisible(): boolean {
+    return this.surfaceVisible;
+  }
+
+  /** 标记用户刚操作过当前面板（用于多面板时挑选最近使用的一页） */
+  markActive(): void {
+    this.lastActiveAt = Date.now();
+  }
+
+  /** 最近一次用户交互时间戳 */
+  getLastActiveAt(): number {
+    return this.lastActiveAt;
   }
 
   /**
@@ -185,7 +257,11 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     // 注意：retainContextWhenHidden 不在这里设置——它不是 WebviewOptions 字段，
     // 由注册视图 / createWebviewPanel 的选项传入（隐藏面板时保留 iframe 会话）。
     webview.options = { enableScripts: true };
-    webview.onDidReceiveMessage((msg: PanelMessage) => this.onMessage(msg));
+    webview.onDidReceiveMessage((msg: PanelMessage) => {
+      // 任何来自页面的消息都说明用户正在操作这个面板；据此更新目标选择
+      this.markActive();
+      this.onMessage(msg);
+    });
     if (!this.openedOnce) {
       this.openedOnce = true;
       this.onFirstOpen?.(); // 首次打开：触发一次性引导（如"移到右侧栏"提示）
@@ -288,6 +364,10 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'restart':
         void this.manager.restart();
         break;
+      case 'connectExternal':
+        // 连接外部实例：交给扩展入口完成地址输入、校验与会话重置
+        void vscode.commands.executeCommand('dsh.connectExternal');
+        break;
       case 'stop':
         this.wasConnected = false;
         void this.manager.stop();
@@ -309,6 +389,12 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         // 「需要登录」引导页提交的启动网址：转交扩展校验与兑换（成败反馈在扩展侧提示）
         this.ui.onAuthUrlSubmit?.(msg.url);
         break;
+      case 'authRequestPairing':
+        this.ui.onPairingRequest?.();
+        break;
+      case 'authCancelPairing':
+        this.ui.onPairingCancel?.();
+        break;
       case 'bridgeCopyText':
         // 桥接剪贴板消息：VS Code 会拦截跨源 iframe 的原生 clipboard API，
         // 这里由扩展宿主写系统剪贴板，并回执给 iframe 收尾其 writeText Promise。
@@ -317,6 +403,10 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'dismissMicHint':
         // 用户永久关闭麦克风提示：由扩展写 globalState，随后重渲染不再带这块 DOM
         this.ui.onMicHintDismiss?.();
+        break;
+      case 'panelFocus':
+        // 页面获得焦点/被点击：仅用于刷新最近活跃时间（外层 listener 已 markActive）
+        this.markActive();
         break;
       case 'bridgeInsertMentionsAck':
         // 页面回执：唤醒等待中的 insertMentions（找不到输入框时为 false）
@@ -335,6 +425,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeDeleteImages':
       case 'bridgeCacheSummaryPut':
       case 'bridgeCacheSummaryGet':
+      case 'bridgeSnapshotTurn':
+      case 'bridgeSnapshotStateQuery':
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
         void handleBridgeMessage(msg, this.bridgeDeps());
         break;
@@ -421,6 +513,17 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         saveCachedSummary: async (key: string, payload: unknown) => {
           await this.ui.changesSummaryCache!.put(key, payload);
         },
+      }),
+      // 每轮改动全文快照：回合结束时保存；点击时先按坐标取「当时」的两侧全文
+      ...(this.ui.changesSnapshots === undefined ? {} : {
+        saveTurnSnapshot: async (turn) => {
+          await this.ui.changesSnapshots!.saveTurn(turn);
+        },
+        findTurnSnapshot: async (ref) => {
+          const snap = await this.ui.changesSnapshots!.findByCoordinates(ref.sessionId, ref.seq, ref.index);
+          return snap === null || snap === undefined ? null : { before: snap.before, after: snap.after, path: snap.absolutePath };
+        },
+        snapshotIndices: async (ref) => await this.ui.changesSnapshots!.indicesOf(ref.sessionId, ref.seq),
       }),
       // 回执：由顶层握手脚本转发回 iframe（saveImageAck / deleteImagesAck）。
       // 宿主可能已被销毁（关闭编辑区标签页与桥接回执的竞态），投递失败不应冒到用户面前。
@@ -539,7 +642,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
             break;
           }
           if (authState === 'needed') {
-            html = authRequiredPage(t, ctx);
+            html = authRequiredPage(t, ctx, { pairingSupported: this.ui.pairingSupported?.() === true });
             break;
           }
           // iframe 与 CSP 必须同源：先定最终加载地址（解析后的本地可达 URL），
@@ -573,10 +676,15 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
           break;
         }
         case 'failed':
-          html = errorPage(t, ctx, s.error ? t(s.error, s.errorVars) : t('err.loadFailed'));
+          html = errorPage(
+            t, ctx, s.error ? t(s.error, s.errorVars) : t('err.loadFailed'),
+            { connectExternal: this.ui.autoStart?.() === false },
+          );
           break;
         case 'idle':
-          html = this.wasConnected ? disconnectedPage(t, ctx) : stoppedPage(t, ctx);
+          html = this.wasConnected
+            ? disconnectedPage(t, ctx, { connectExternal: this.ui.autoStart?.() === false })
+            : stoppedPage(t, ctx, { connectExternal: this.ui.autoStart?.() === false });
           break;
         case 'detecting':
           html = loadingPage(t, ctx, 'panel.detecting');
@@ -610,4 +718,20 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     if (!this.webview) return;
     this.render();
   }
+}
+
+/**
+ * 选择右键「添加到对话」要写入的 DSH 面板。
+ *
+ * 只考虑当前可见的面板（侧边栏视图或激活的编辑区标签页），并在多个可见面板中
+ * 选最近使用的一个，避免在侧边栏对话时错误地新开编辑区页面或写入后台标签页。
+ */
+export function selectChatTarget(providers: readonly DshPanelProvider[]): DshPanelProvider | null {
+  let target: DshPanelProvider | null = null;
+  for (const provider of providers) {
+    if (!provider.isSurfaceVisible()) continue;
+    // 时间相同的情况下取数组靠后的面板（编辑区面板在侧边栏之后追加，便于新建后立即命中）
+    if (target === null || provider.getLastActiveAt() >= target.getLastActiveAt()) target = provider;
+  }
+  return target;
 }

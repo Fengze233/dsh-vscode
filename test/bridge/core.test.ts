@@ -183,6 +183,16 @@ test('buildOpenDiffMessage 与 buildOpenFileMessage 同形（cwd/诊断字段可
   assert.deepEqual(buildOpenDiffMessage('/ws/a.ts', '/ws', undefined, diff), {
     kind: 'openDiff', path: '/ws/a.ts', cwd: '/ws', diff,
   });
+  // 轮次坐标（快照查找用）：只有合法字段才带上
+  assert.deepEqual(
+    buildOpenDiffMessage('src/a.ts', '/ws', undefined, diff, { sessionId: 's1', seq: 7, index: 0, turn: 2 }),
+    { kind: 'openDiff', path: 'src/a.ts', cwd: '/ws', diff, snapshot: { sessionId: 's1', seq: 7, index: 0, turn: 2 } },
+  );
+  assert.equal(
+    (buildOpenDiffMessage('/ws/a.ts', undefined, undefined, diff, { sessionId: '', seq: 7, index: 0 }) as { snapshot?: unknown }).snapshot,
+    undefined,
+    '缺少 sessionId 的坐标不应带上',
+  );
 });
 
 test('resolveWorkspacePath / sameWorkspacePath：路径归一与跨平台比较', () => {

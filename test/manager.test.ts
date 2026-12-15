@@ -189,13 +189,14 @@ test('自动启动成功：down,down,dsh → ready(owned=true)，状态序列正
   h.manager.dispose();
 });
 
-test('启动超时：failed + err.startTimeout', async () => {
+test('启动超时：failed + err.startTimeout，并停掉自己拉起的子进程（避免下次复用陈旧实例）', async () => {
   const h = makeHarness();
   h.probeQueue = ['down'];
   const s = await h.manager.ensureRunning();
   assert.equal(s.state, 'failed');
   assert.equal(s.error, 'err.startTimeout');
   assert.equal(s.errorVars?.seconds, 0); // startTimeoutMs=50 → round(50/1000)=0（dsh.startTimeoutMs 默认 45 秒）
+  assert.ok(h.child !== null && h.child.killed.length > 0, '超时后应收掉子进程（否则下次启动会复用它、拿不到 launch URL）');
   h.manager.dispose();
 });
 
@@ -384,6 +385,81 @@ test('ensureRunning 并发幂等：只 spawn 一次', async () => {
   h.manager.dispose();
 });
 
+test('issue #61：connectExternal 只探测目标，即使 autoStart=true 也不启动子进程', async () => {
+  const h = makeHarness();
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.connectExternal('127.0.0.1', 4000);
+  assert.equal(s.state, 'ready');
+  assert.equal(s.owned, false);
+  assert.equal(h.spawnCount, 0);
+  assert.deepEqual(h.manager.getTarget(), { host: '127.0.0.1', port: 4000 });
+  assert.equal(s.url, 'http://127.0.0.1:4000/');
+  h.manager.dispose();
+});
+
+test('issue #61：connectExternal 目标无服务时直接失败，不换端口也不自启', async () => {
+  const h = makeHarness();
+  h.probeQueue = ['down'];
+  const s = await h.manager.connectExternal('127.0.0.1', 4000);
+  assert.equal(s.state, 'failed');
+  assert.equal(s.error, 'err.notRunning');
+  assert.equal(h.spawnCount, 0);
+  h.manager.dispose();
+});
+
+test('issue #61：从自启实例切换到外部实例时收掉旧子进程，外部进程不被管理', async () => {
+  const h = makeHarness();
+  h.probeQueue = ['down', 'dsh'];
+  await h.manager.ensureRunning();
+  const oldChild = h.child!;
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.connectExternal('127.0.0.1', 4000);
+  assert.equal(s.state, 'ready');
+  assert.ok(oldChild.killed.length > 0, '旧的自启子进程必须停止');
+  assert.equal(h.manager.getSnapshot().owned, false);
+  // 停止外部连接只回到 idle，不会误以为外部进程归自己管
+  await h.manager.stop();
+  assert.equal(h.manager.getSnapshot().state, 'idle');
+  h.manager.dispose();
+});
+
+test('issue #61：无关配置变更保留外部目标；host/port 变更后按新目标重新探测', async () => {
+  const h = makeHarness();
+  h.probeQueue = ['dsh'];
+  await h.manager.connectExternal('127.0.0.1', 4000);
+  await h.manager.reconfigure({
+    profile: 'custom', host: '127.0.0.1', port: 3080, extraArgs: [], autoStart: true, timeoutMs: 100, pollMs: 5,
+  });
+  assert.deepEqual(h.manager.getTarget(), { host: '127.0.0.1', port: 4000 }, 'profile 变更不能把外部目标改回配置端口');
+  assert.equal(h.manager.getSnapshot().state, 'ready');
+
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.reconfigure({
+    host: '127.0.0.1', port: 5000, extraArgs: [], autoStart: false, timeoutMs: 100, pollMs: 5,
+  });
+  assert.equal(s.state, 'ready');
+  assert.deepEqual(h.manager.getTarget(), { host: '127.0.0.1', port: 5000 });
+  assert.equal(s.url, 'http://127.0.0.1:5000/');
+  h.manager.dispose();
+});
+
+test('issue #63：双面板并发启动超时只留一个子进程，重试时可重新启动', async () => {
+  const h = makeHarness();
+  h.probeQueue = ['down'];
+  const [a, b] = await Promise.all([h.manager.ensureRunning(), h.manager.ensureRunning()]);
+  assert.equal(a.state, 'failed');
+  assert.equal(a.error, 'err.startTimeout');
+  assert.equal(b.error, 'err.startTimeout');
+  assert.equal(h.spawnCount, 1, '并发调用只能拉起一个子进程');
+  assert.ok(h.child!.killed.length > 0, '超时后必须收掉子进程');
+
+  h.probeQueue = ['down', 'dsh'];
+  const retry = await h.manager.ensureRunning();
+  assert.equal(retry.state, 'ready');
+  assert.equal(h.spawnCount, 2, '重试应重新拉起一个子进程，而不是复用超时残留实例');
+  h.manager.dispose();
+});
+
 test('reconfigure 换端口或 profile：自启服务按新目标重启', async () => {
   for (const target of [{ port: 4000 }, { profile: 'custom-profile' }]) {
     const h = makeHarness();
@@ -432,10 +508,22 @@ test('复用外部服务失联：健康探测发现后回到 idle（面板显示
   h.probeQueue = ['dsh'];
   await h.manager.ensureRunning();
   assert.equal(h.manager.getSnapshot().state, 'ready');
-  h.probeQueue = ['down']; // 外部服务失联
-  await new Promise((r) => setTimeout(r, 90));
-  assert.equal(h.manager.getSnapshot().state, 'idle');
-  h.manager.dispose();
+  try {
+    h.probeQueue = ['down', 'down', 'dsh', 'down', 'down', 'down'];
+    const before = h.probeCount;
+    await waitFor(() => h.manager.getSnapshot().state === 'idle');
+    assert.equal(h.probeCount - before, 6, '成功探测应重置连续失败次数');
+  } finally { h.manager.dispose(); }
+});
+
+test('端口变成其他服务时不等待三次超时', async () => {
+  const h = makeHarness({}, { healthIntervalMs: 10 });
+  try {
+    h.probeQueue = ['dsh', 'foreign'];
+    await h.manager.ensureRunning();
+    await waitFor(() => h.manager.getSnapshot().state === 'idle');
+    assert.equal(h.probeCount, 2);
+  } finally { h.manager.dispose(); }
 });
 
 test('Windows spawn 带 cwd 同步抛 EINVAL 时自动去掉 cwd 重试一次并成功', async () => {
@@ -587,6 +675,20 @@ test('stdout 网址端口与当前目标端口不一致（如残留旧端口输�
   const s = await done;
   assert.equal(s.state, 'ready');
   assert.deepEqual(launchUrls, []);
+  h.manager.dispose();
+});
+
+test('stdout 打印 --public-url 公网启动网址 → 改写到当前本地目标后交给 onLaunchUrl', async () => {
+  const launchUrls: string[] = [];
+  const h = makeHarness(undefined, { onLaunchUrl: (u) => launchUrls.push(u) });
+  h.probeQueue = ['foreign', 'down', 'dsh'];
+  const done = h.manager.ensureRunning();
+  await waitFor(() => h.child !== null);
+  const token = 'ZQpcwOGassFgG-SOxgnI4JSqJp5UmgVUqeo2rZzNYAI';
+  h.child!.emitStdout(`dsh web: https://example.com/?token=${token}\n`);
+  const s = await done;
+  assert.equal(s.state, 'ready');
+  assert.deepEqual(launchUrls, [`http://127.0.0.1:3081/?token=${token}`]);
   h.manager.dispose();
 });
 

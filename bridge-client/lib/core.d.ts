@@ -26,7 +26,23 @@ export function buildOpenDiffMessage(
   cwd: string | undefined,
   missReason?: string,
   diff?: BridgeTextDiff,
-): { kind: 'openDiff'; path: string; cwd?: string; missReason?: string; diff?: BridgeTextDiff };
+  snapshot?: BridgeSnapshotRef,
+): {
+  kind: 'openDiff';
+  path: string;
+  cwd?: string;
+  missReason?: string;
+  diff?: BridgeTextDiff;
+  snapshot?: BridgeSnapshotRef;
+};
+
+/** 一轮改动里某个文件的精确坐标（扩展侧据此取持久化的全文快照） */
+export interface BridgeSnapshotRef {
+  sessionId: string;
+  seq: number;
+  index: number;
+  turn?: number;
+}
 
 /** DSH `/api/changes.diff` 的文本比较（before/after 为「该侧是否存在」） */
 export interface BridgeDiffHunk {

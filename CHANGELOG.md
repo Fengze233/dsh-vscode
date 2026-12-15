@@ -1,3 +1,47 @@
+## [0.5.4] - 2026-12-15
+
+### 新增
+
+- **每轮改动的全文快照（跨重启保留历史 diff）**：此前点击历史卡片能看 diff 需要两个条件——DSH Host 还活着（hunk 来自内存/tmpdir）且磁盘仍是该轮结束时的内容；还原/删除文件或 DSH 重启后只能退回 git 基线，甚至打不开。现在桥接在 summary 首次成功拿到时（回合刚结束）立刻抓齐本轮每个文本文件的 hunk，扩展用「当前磁盘内容 + 反向套用 hunk」还原改前/改后全文，按内容哈希持久化到扩展 `globalStorage` 的 `changes-snapshots/`（`index.json` + `blobs/<sha1>`，去重；30 天 / 200 轮 / 单文件 2MB / 总 64MB 上限）；点击时按点击所在的会话轮次（`data-chat-turn`）定位 `sessionId/seq/index/turn` 坐标，优先读这份全文快照开 diff——之后即使文件被还原、提交、再次修改，或 DSH 重启，每轮历史 diff 都照常显示（与 VS Code Chat 的 checkpoint 快照同理）。扩展保存快照后会回执已存下标（历史回放时桥接再按轮次查询），快路径点击直接带坐标、不再请求 Host 的 `/api/changes.diff`（Host 按需计算 diff，往返通常要几百毫秒）；快照缺失才回退到原来的 hunk/git 链路。
+- **外部启动 DSH 的自动发现**：桥接插件的 Host 侧监听 `webserver/entry-url`，把当前
+  DSH 的登录启动网址写入 `$DSH_HOME/.vscode-launch-url-<port>.json`（权限 `0600`）。
+  扩展复用外部启动的 DSH 时自动读取该文件并完成登录，无需手动粘贴。安装器会按字节
+  比较 Host 侧 `index.js`，已有桥接安装会在下次激活时刷新。
+- **DSH ≥0.2.3 / 0.3.0 设备配对（按能力探测门控）与灵活登录输入**：
+  - `probeServiceDetail()` 识别匿名 401/403 页面里的 `<dsh-device-pairing>` 标记，仅在宿主实际支持配对时才在登录页渲染「申请配对」入口（0.2.2 及更早版本保持不显示，避免 404）；
+  - 实现完整设备配对流（`POST /pairing/request`、`/pairing/status`、`/pairing/cancel`）并持久化签名会话 cookie；
+  - 登录框支持直接粘贴 43 位裸 token、`localhost` 别名以及 `--public-url` 链接并自动归一化到当前目标 `host:port`（不同回环端口仍保留原 host 触发不匹配提示）。
+- **扩展显示语言覆盖（`dsh.language`）与完整英文日志/右键菜单本地化**：新增 `dsh.language`（`auto` / `en` / `zh-cn`）设置，支持不改 VS Code 界面语言独立切换扩展日志、状态栏 tooltip 与面板提示语言，修改设置后即时刷新；同步把 Output 通道日志与桥接右键菜单（`Copy` / `Paste` / `Cut` / `Select All` / `Undo` / `Redo`）纳入中英双语本地化，简体中文体验保持不变。
+- **连接外部实例（#61）**：新增 `DSH: 连接外部实例` 命令与 `dsh.connectExternal` 消息入口；关闭 `dsh.autoStart` 后失败/停止占位页也会显示该按钮。用户可输入 `host:port` 或启动网址，插件探测并切换到运行中的外部 DSH，不拉起子进程；从自启服务切换时会先停止旧子进程，停止外部连接也不会误停外部进程。
+- **自动清理登录记录（#64）**：新增 `DSH: 清理登录记录` 命令，激活时也会检查 DSH Desktop 的 `Network/Cookies` 数据库；当环回 `dsh-auth-*` Cookie 超过阈值时先备份数据库，再保留最新一条、删除其余匹配 Cookie，并清理本插件自身的历史备份与过期 launch-url 文件。需要运行时内置 `node:sqlite`，不支持时记录跳过日志；不会删除其他 Cookie 或 DSH 凭据。
+
+### 修复
+
+- **侧边栏对话时右键添加文件/选区会误开页面（回归）**：右键「添加到对话」此前只查找
+  编辑区面板，找不到就新建页面版 DSH，导致侧边栏使用中也会多开一页。现在会先在所有
+  可见的 DSH 面板（左右侧边栏与编辑区）中选择最近使用的一页；隐藏标签页不再抢占目标，
+  只有全部面板都不可见时才沿用新建页面的旧行为。
+- **识别 DSH 0.3 的 HTML 登录页**：未登录探测不再只认旧版 `dsh web` 纯文本响应；
+  当前版本渲染的 `Connect to this Host` 页面（`enterAuthenticationPage` /
+  `dsh-device-pairing`）也能被识别为运行中的 DSH，避免被误判为端口占用而级联换端口。
+- **`--public-url` 启动的登录网址可以自动捕获**：dsh 打印公网/反代地址
+  （如 `https://example.com/?token=…`）时，按进程级 token 改写到扩展实际通信的回环
+  目标后再兑换 cookie；手动粘贴公网启动网址同样支持。环回地址但端口不匹配的残留输出
+  仍会被拒绝。
+- **DSH Desktop 0.3 环境头显示「未知」版本（#56）**：Desktop 0.3 将 CLI 运行时打进
+  `resources/app.asar`，磁盘上不再有可读的 `package.json`。新增 asar 清单读取，
+  按 `dsh/node_modules/@deepseek-ai/dsh/package.json` 读取真实版本。
+- **启动超时后残留子进程与双面板重复启动（#57 / #63）**：超时先停止本次拉起的子进程
+  再允许重试；`ensureRunning` 并发调用共享同一个启动过程，两个面板不会各拉一个实例；
+  失败页与停止页区分自启/外部实例，避免误判端口占用。配置切换 host/port 后外部目标
+  也会重新探测，不再因 ready 快照短路沿用旧地址。
+- **外部实例与自动启动文档对齐（#61 / #62）**：README 中英补充关闭 `dsh.autoStart`
+  后连接外部实例的方式，并同步登录页排查说明。
+
+### 测试
+
+测试用例共 479 个；本地 Linux 验证 476 个通过、3 个按环境门控跳过。
+
 ## [0.5.2] - 2026-12-13
 
 ### 新增
