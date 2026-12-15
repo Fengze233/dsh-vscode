@@ -13,7 +13,7 @@
   - 登录框支持直接粘贴 43 位裸 token、`localhost` 别名以及 `--public-url` 链接并自动归一化到当前目标 `host:port`（不同回环端口仍保留原 host 触发不匹配提示）。
 - **扩展显示语言覆盖（`dsh.language`）与完整英文日志/右键菜单本地化**：新增 `dsh.language`（`auto` / `en` / `zh-cn`）设置，支持不改 VS Code 界面语言独立切换扩展日志、状态栏 tooltip 与面板提示语言，修改设置后即时刷新；同步把 Output 通道日志与桥接右键菜单（`Copy` / `Paste` / `Cut` / `Select All` / `Undo` / `Redo`）纳入中英双语本地化，简体中文体验保持不变。
 - **连接外部实例（#61）**：新增 `DSH: 连接外部实例` 命令与 `dsh.connectExternal` 消息入口；关闭 `dsh.autoStart` 后失败/停止占位页也会显示该按钮。用户可输入 `host:port` 或启动网址，插件探测并切换到运行中的外部 DSH，不拉起子进程；从自启服务切换时会先停止旧子进程，停止外部连接也不会误停外部进程。
-- **自动清理登录记录（#64）**：新增 `DSH: 清理登录记录` 命令，激活时也会检查 DSH Desktop 的 `Network/Cookies` 数据库；当环回 `dsh-auth-*` Cookie 超过阈值时先备份数据库，再删除过期认证 Cookie，并清理本插件自身的历史备份与过期 launch-url 文件。需要运行时内置 `node:sqlite`，不支持时记录跳过日志；不会删除其他 Cookie 或 DSH 凭据。
+- **自动清理登录记录（#64）**：新增 `DSH: 清理登录记录` 命令，激活时也会检查 DSH Desktop 的 `Network/Cookies` 数据库；当环回 `dsh-auth-*` Cookie 超过阈值时先备份数据库，再保留最新一条、删除其余匹配 Cookie，并清理本插件自身的历史备份与过期 launch-url 文件。需要运行时内置 `node:sqlite`，不支持时记录跳过日志；不会删除其他 Cookie 或 DSH 凭据。
 
 ### 修复
 

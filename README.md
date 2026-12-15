@@ -132,7 +132,7 @@ Everything the extension adds on top of the DSH web UI:
 ## 🆕 What's new in 0.5.4
 
 - **Connect to an external instance** — with `dsh.autoStart` off, the failed/stopped panel now offers **Connect to External Instance** (also `DSH: Connect to External Instance`): enter `host:port` or a launch URL and the extension switches to that running DSH without starting a child process. Switching away from an extension-started service stops the old child first.
-- **Automatic login-record cleanup** — on activation (and via `DSH: Clean Up Login Records`) the extension checks the DSH Desktop `Network/Cookies` database and removes stale loopback `dsh-auth-*` cookies once they exceed the threshold, backing up the database first. Other cookies and DSH credentials are left untouched. Cleanup requires a VS Code runtime with `node:sqlite`; otherwise it is skipped safely.
+- **Automatic login-record cleanup** — on activation (and via `DSH: Clean Up Login Records`) the extension checks the DSH Desktop `Network/Cookies` database; once loopback `dsh-auth-*` cookies exceed the threshold, it backs up the database and removes all but the newest matching cookie. Other cookies and DSH credentials are left untouched. Cleanup requires a VS Code runtime with `node:sqlite`; otherwise it is skipped safely.
 - **DSH Desktop 0.3 version detection** — the environment header now reads the DSH version from the `app.asar` package manifest when Desktop no longer ships a loose `package.json`, instead of showing “unknown”.
 - **More reliable startup and timeout handling** — an already-timed-out startup now releases its child process before a retry, concurrent panel requests share one first start, and startup probes recognize both the device-pairing marker and `--public-url` redirects without changing the configured host/port.
 - **Clearer external-service docs** — documented how to attach to an external DSH instance when auto-start is disabled, and aligned the login-page troubleshooting steps with the new probe behavior.
@@ -155,7 +155,7 @@ Everything the extension adds on top of the DSH web UI:
 | `DSH: Restart Service` | Restart the extension-managed service |
 | `DSH: Stop Service` | Stop the extension-started service |
 | `DSH: Connect to External Instance` | Connect to a running external DSH instance (also offered on the error page when `dsh.autoStart` is off) |
-| `DSH: Clean Up Login Records` | Remove stale local `dsh-auth-*` cookies from the DSH Desktop profile (backs up the database first) |
+| `DSH: Clean Up Login Records` | Keep the newest local `dsh-auth-*` cookie and remove the rest from the DSH Desktop profile (backs up the database first) |
 | `DSH: Copy URL` | Copy the DSH page URL |
 | `DSH: Show Logs` | Open the DSH output channel |
 | `DSH: Copy Logs` | Copy the full log (environment + service) for bug reports |

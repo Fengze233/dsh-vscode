@@ -136,7 +136,7 @@ npm run package        # 产出 dsh-vscode.vsix
 ## 🆕 0.5.4 新特性
 
 - **连接外部实例**——关闭 `dsh.autoStart` 后，失败/停止占位页提供「连接外部实例」按钮（也可运行 `DSH: 连接外部实例`）：输入 `host:port` 或启动网址，插件切换到该运行中的 DSH，不启动子进程；从插件自启服务切换时会先停掉旧子进程。
-- **自动清理登录记录**——激活时（以及运行 `DSH: 清理登录记录`）检查 DSH Desktop 的 `Network/Cookies` 数据库，超过阈值时备份数据库并删除过期的环回 `dsh-auth-*` Cookie；其他 Cookie 与 DSH 凭据不会被改动。需要 VS Code 运行时内置 `node:sqlite`，不支持时安全跳过。
+- **自动清理登录记录**——激活时（以及运行 `DSH: 清理登录记录`）检查 DSH Desktop 的 `Network/Cookies` 数据库；环回 `dsh-auth-*` Cookie 超过阈值时先备份数据库，再保留最新一条并删除其余匹配 Cookie；其他 Cookie 与 DSH 凭据不会被改动。需要 VS Code 运行时内置 `node:sqlite`，不支持时安全跳过。
 - **识别 DSH Desktop 0.3 版本**——Desktop 不再提供散落的 `package.json` 时，环境信息头改为从 `app.asar` 内的包清单读取 DSH 版本，不再显示「未知」。
 - **更可靠的启动与超时处理**——启动超时后先释放子进程再允许重试，双面板并发启动共享同一个首启过程；探测同时识别设备配对标记与 `--public-url` 跳转，不改变用户配置的 host/port。
 - **外部服务文档说明**——补充关闭自动启动后如何连接外部 DSH 实例，并同步登录页排查步骤与新的探测行为。
@@ -159,7 +159,7 @@ npm run package        # 产出 dsh-vscode.vsix
 | `DSH: 重启服务` | 重启插件管理的服务 |
 | `DSH: 停止服务` | 停止插件启动的服务 |
 | `DSH: 连接外部实例` | 连接运行中的外部 DSH 实例（关闭 `dsh.autoStart` 时失败页也会提供入口） |
-| `DSH: 清理登录记录` | 删除 DSH Desktop profile 中过期的本地 `dsh-auth-*` Cookie（清理前先备份数据库） |
+| `DSH: 清理登录记录` | 保留 DSH Desktop profile 中最新的本地 `dsh-auth-*` Cookie，删除其余匹配记录（清理前先备份数据库） |
 | `DSH: 复制网址` | 复制 DSH 页面地址 |
 | `DSH: 查看日志` | 打开 DSH 日志输出通道 |
 | `DSH: 复制日志` | 复制完整日志（环境信息 + 服务日志），用于问题报告 |
