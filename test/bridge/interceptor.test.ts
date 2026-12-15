@@ -1233,3 +1233,16 @@ test('点击快路径：页面重开（summary 走缓存回放）时通过 snaps
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('页面获得焦点或指针交互时向父页面发送 panelFocus（200ms 节流）', () => {
+  const b = loadBridge({ fetch: async () => jsonResponse({}) });
+  try {
+    b.apply();
+    b.emitWin('focus', {});
+    b.emitDoc('pointerdown', {});
+    const focuses = b.parentMessages.filter((m: any) => m.kind === 'panelFocus');
+    assert.equal(focuses.length, 1, '节流窗口内只发送一次 panelFocus');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});

@@ -12,7 +12,7 @@ import { readDesktopDshVersion } from './service/desktopVersion';
 import { ServiceManager, type ManagerOptions } from './service/manager';
 import { localizeLaunchUrl, parseExternalTarget, readBridgeLaunchUrl } from './service/launchUrl';
 import { cleanupDesktopLoginCookies } from './service/loginRecords';
-import { DshPanelProvider } from './panel/provider';
+import { DshPanelProvider, selectChatTarget } from './panel/provider';
 import { DiffViewer } from './panel/diff-view';
 import { ChangesSummaryCache } from './bridge/changes-cache';
 import { snapshotStoreFor } from './bridge/changes-snapshots';
@@ -973,9 +973,13 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     });
     panel.onDidChangeViewState((e) => {
+      // 编辑区标签页激活/失活时同步可见性，供右键「添加到对话」选择目标；
+      // 侧边栏由 WebviewView 自身的 visible 状态驱动。
+      provider.setSurfaceVisible(e.webviewPanel.active);
       if (e.webviewPanel.active) activeEditorPanel = panel;
     });
     provider.resolveWebview(panel.webview);
+    provider.setSurfaceVisible(panel.active);
     // 只把真正处于激活态的面板记为「当前页」：重载窗口时序列化器会一次性恢复多页，
     // 无条件覆盖会让「添加到对话」落到最后恢复的那页而不是用户正在看的这页。
     if (panel.active) activeEditorPanel = panel;
@@ -1012,6 +1016,13 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   /**
+   * 当前应接收「添加到对话」的面板：优先可见且最近使用的面板（含左右侧边栏与编辑区），
+   * 找不到时再退回旧的编辑区逻辑（保留后台标签页兼容行为）。
+   */
+  const activeChatProvider = (): DshPanelProvider | null =>
+    selectChatTarget(panels) ?? activeEditorProvider();
+
+  /**
    * 资源管理器右键「DSH → 添加到对话」：把选中文件以 `@路径` 插进 DSH 输入框。
    *
    * 路径口径（v0.5.1）：
@@ -1042,7 +1053,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     // 优先插到用户正在看的标签页；一个都没开时先开一个新的
-    const provider = activeEditorProvider() ?? openInEditor();
+    const provider = activeChatProvider() ?? openInEditor();
     if (await provider.insertMentions(mentions)) {
       void vscode.window.showInformationMessage(t('msg.addToChatOk', { count: mentions.length }));
     } else {
@@ -1080,7 +1091,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showWarningMessage(t('msg.addToChatFailed'));
       return;
     }
-    const provider = activeEditorProvider() ?? openInEditor();
+    const provider = activeChatProvider() ?? openInEditor();
     if (await provider.insertMentions([reference])) {
       void vscode.window.showInformationMessage(t('msg.addSelectionOk', { reference }));
     } else {

@@ -1364,6 +1364,21 @@ window.__ModuleLoader__.load({
     window.addEventListener("message", onParentMessage);
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("contextmenu", onContextMenu, true);
+    // 通知父页面用户正在操作当前 DSH 页面：侧边栏与编辑区多面板并存时，
+    // 扩展据此把右键「添加到对话」写入最近使用的一页（修复侧边栏操作误开新页面）。
+    let lastPanelFocusPost = 0;
+    const notifyPanelFocus = () => {
+      const now = Date.now();
+      if (now - lastPanelFocusPost < 200) return;
+      lastPanelFocusPost = now;
+      try {
+        parent.postMessage({ kind: "panelFocus" }, "*");
+      } catch (err) {
+        // 父页面不可达（独立浏览器打开）时忽略
+      }
+    };
+    window.addEventListener("focus", notifyPanelFocus);
+    document.addEventListener("pointerdown", notifyPanelFocus, true);
     // 点击菜单外任意处／滚动／窗口失焦时收起自定义菜单
     document.addEventListener("pointerdown", (e) => {
       if (menuEl && !menuEl.contains(e.target)) hideMenu();

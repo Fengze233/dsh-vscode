@@ -140,6 +140,14 @@ test('readyPage 握手脚本包含剪贴板读取（粘贴兜底）的上下行�
   assert.ok(html.includes('typeof d.text === \'string\''), '回执应透传剪贴板文本');
 });
 
+test('readyPage 会把外层与 DSH 页面的焦点上报为 panelFocus', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  assert.ok(html.includes("window.addEventListener('focus', () => vscode.postMessage({ type: 'panelFocus' }))"),
+    '外层 webview 获得焦点应上报 panelFocus');
+  assert.ok(html.includes("kind === 'panelFocus'"), '应接收 iframe 的 panelFocus');
+  assert.ok(html.includes("type: 'panelFocus'"), '应转发 panelFocus 给扩展宿主');
+});
+
 test('readyPage 未启用桥接时不注入握手脚本', () => {
   const html = readyPage('http://127.0.0.1:3080/', ctx());
   // 未传第三参（或 enabled=false）时保持向后兼容，不注入握手脚本

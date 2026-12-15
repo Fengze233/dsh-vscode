@@ -94,6 +94,8 @@ export type PanelMessage =
   | { type: 'authSubmitLaunchUrl'; url: string }
   /** 麦克风提示被用户关掉：扩展侧持久化，之后不再渲染（真机反馈：不要每次弹） */
   | { type: 'dismissMicHint' }
+  /** 外层 webview 或 DSH 页面获得焦点/被点击：用于更新最近使用的面板 */
+  | { type: 'panelFocus' }
   /** 「本轮改动」清单缓存：页面把成功的 summary 响应交给扩展保存（重启后回放） */
   | { type: 'bridgeCacheSummaryPut'; key: string; payload: unknown }
   /** 「本轮改动」清单缓存：页面请求回放（扩展查到则回 ack，payload 缺省 = 无缓存） */
@@ -191,6 +193,8 @@ const MIC_HINT_SCRIPT = `
 /** 按钮点击 → postMessage 的内联脚本（nonce 放行） */
 const BUTTON_SCRIPT = `
 const vscode = acquireVsCodeApi();
+// 面板获得焦点时通知扩展：多面板（侧边栏/编辑区）并存时用于把「添加到对话」发到最近使用的一页
+window.addEventListener('focus', () => vscode.postMessage({ type: 'panelFocus' }));
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('button[data-action]');
   if (!btn) return;
@@ -333,6 +337,11 @@ if (iframeEl) {
     // 插入文件引用回执：交给扩展决定提示「已添加」还是「面板未就绪」
     if (d && d.kind === 'insertMentionsAck') {
       vscode.postMessage({ type: 'bridgeInsertMentionsAck', ok: d.ok === true });
+      return;
+    }
+    // DSH 页面内获得焦点/点击：转发给扩展，更新最近使用的面板（多面板目标选择）
+    if (d && d.kind === 'panelFocus') {
+      vscode.postMessage({ type: 'panelFocus' });
       return;
     }
     // v0.5.1：工作区绑定完成回执（成功/降级都算完成）：扩展侧据此停止在重渲染时重发绑定请求，

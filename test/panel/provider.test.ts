@@ -1,7 +1,7 @@
 // test/panel/provider.test.ts — 面板 provider 的重渲染入口与消息路由
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DshPanelProvider } from '../../src/panel/provider';
+import { DshPanelProvider, selectChatTarget } from '../../src/panel/provider';
 import { initI18n, t } from '../../src/i18n';
 import * as vscodeStub from '../vscode-stub';
 
@@ -261,4 +261,54 @@ test('insertMentions 在没有绑定 webview 时直接返回 false', async () =>
     {},
   );
   assert.equal(await provider.insertMentions(['@src/a.ts']), false);
+});
+
+test('selectChatTarget：只选可见面板，并优先最近使用的一页', (t) => {
+  let now = 1_000;
+  t.mock.method(Date, 'now', () => now);
+  const sidebar = new DshPanelProvider(fakeManager() as never);
+  const editor = new DshPanelProvider(fakeManager() as never);
+
+  assert.equal(selectChatTarget([sidebar, editor]), null, '都不可见时不能选中任何面板');
+
+  sidebar.setSurfaceVisible(true);
+  assert.equal(selectChatTarget([sidebar, editor]), sidebar, '只有侧边栏可见时应选侧边栏');
+
+  editor.setSurfaceVisible(true); // 同一时间戳：数组靠后的编辑区面板优先
+  assert.equal(selectChatTarget([sidebar, editor]), editor);
+
+  now = 2_000;
+  sidebar.markActive();
+  assert.equal(selectChatTarget([sidebar, editor]), sidebar, '最近操作过的侧边栏应胜出');
+
+  editor.setSurfaceVisible(false);
+  assert.equal(selectChatTarget([sidebar, editor]), sidebar, '不可见的编辑区不能抢目标');
+});
+
+test('侧边栏可见性与 panelFocus 消息都会更新最近活跃时间', (t) => {
+  let now = 1_000;
+  t.mock.method(Date, 'now', () => now);
+  const provider = new DshPanelProvider(fakeManager() as never);
+  const view = fakeView() as ReturnType<typeof fakeView> & {
+    visible: boolean;
+    onDidChangeVisibility: (cb: () => void) => { dispose: () => void };
+  };
+  view.visible = false;
+  let visibilityChanged: (() => void) | undefined;
+  view.onDidChangeVisibility = (cb: () => void) => {
+    visibilityChanged = cb;
+    return { dispose: () => {} };
+  };
+
+  provider.resolveWebviewView(view as never);
+  assert.equal(provider.isSurfaceVisible(), false, '隐藏视图不应作为目标');
+
+  view.visible = true;
+  visibilityChanged?.();
+  assert.equal(provider.isSurfaceVisible(), true);
+  assert.equal(provider.getLastActiveAt(), 1_000);
+
+  now = 2_000;
+  view.fire({ type: 'panelFocus' });
+  assert.equal(provider.getLastActiveAt(), 2_000, '页面获得焦点应刷新活跃时间');
 });

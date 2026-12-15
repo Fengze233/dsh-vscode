@@ -106,6 +106,12 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   private workspaceBootstrapRequested = false;
   /** 等待绑定完成回执的 resolver（超时由等待方自行解除） */
   private bootstrapWaiters: Array<() => void> = [];
+  /** 侧边栏宿主（用于判断当前面板是否可见；编辑区面板由扩展入口设置可见性） */
+  private sidebarView: vscode.WebviewView | null = null;
+  /** 当前宿主是否可见：只有可见面板才会成为「添加到对话」的目标 */
+  private surfaceVisible = false;
+  /** 最近一次用户交互/可见时间：多个面板同时可见时据此选择最近使用的一个 */
+  private lastActiveAt = 0;
 
   /**
    * @param manager 服务管理器（面板与服务状态联动）
@@ -193,7 +199,49 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
+    this.sidebarView = view;
+    this.surfaceVisible = view.visible !== false;
+    if (typeof view.onDidChangeVisibility === 'function') {
+      view.onDidChangeVisibility(() => {
+        this.surfaceVisible = view.visible === true;
+        if (this.surfaceVisible) this.markActive();
+      });
+    }
+    if (typeof view.onDidDispose === 'function') {
+      view.onDidDispose(() => {
+        if (this.sidebarView === view) this.sidebarView = null;
+        this.surfaceVisible = false;
+      });
+    }
+    if (this.surfaceVisible) this.markActive();
     this.resolveWebview(view.webview);
+  }
+
+  /**
+   * 更新编辑区面板的可见/激活状态（由扩展入口在面板激活态变化时调用）。
+   */
+  setSurfaceVisible(visible: boolean): void {
+    if (this.surfaceVisible === visible) {
+      if (visible) this.markActive();
+      return;
+    }
+    this.surfaceVisible = visible;
+    if (visible) this.markActive();
+  }
+
+  /** 当前宿主是否可见：隐藏的面板不能作为「添加到对话」的目标 */
+  isSurfaceVisible(): boolean {
+    return this.surfaceVisible;
+  }
+
+  /** 标记用户刚操作过当前面板（用于多面板时挑选最近使用的一页） */
+  markActive(): void {
+    this.lastActiveAt = Date.now();
+  }
+
+  /** 最近一次用户交互时间戳 */
+  getLastActiveAt(): number {
+    return this.lastActiveAt;
   }
 
   /**
@@ -209,7 +257,11 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     // 注意：retainContextWhenHidden 不在这里设置——它不是 WebviewOptions 字段，
     // 由注册视图 / createWebviewPanel 的选项传入（隐藏面板时保留 iframe 会话）。
     webview.options = { enableScripts: true };
-    webview.onDidReceiveMessage((msg: PanelMessage) => this.onMessage(msg));
+    webview.onDidReceiveMessage((msg: PanelMessage) => {
+      // 任何来自页面的消息都说明用户正在操作这个面板；据此更新目标选择
+      this.markActive();
+      this.onMessage(msg);
+    });
     if (!this.openedOnce) {
       this.openedOnce = true;
       this.onFirstOpen?.(); // 首次打开：触发一次性引导（如"移到右侧栏"提示）
@@ -351,6 +403,10 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'dismissMicHint':
         // 用户永久关闭麦克风提示：由扩展写 globalState，随后重渲染不再带这块 DOM
         this.ui.onMicHintDismiss?.();
+        break;
+      case 'panelFocus':
+        // 页面获得焦点/被点击：仅用于刷新最近活跃时间（外层 listener 已 markActive）
+        this.markActive();
         break;
       case 'bridgeInsertMentionsAck':
         // 页面回执：唤醒等待中的 insertMentions（找不到输入框时为 false）
@@ -662,4 +718,20 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     if (!this.webview) return;
     this.render();
   }
+}
+
+/**
+ * 选择右键「添加到对话」要写入的 DSH 面板。
+ *
+ * 只考虑当前可见的面板（侧边栏视图或激活的编辑区标签页），并在多个可见面板中
+ * 选最近使用的一个，避免在侧边栏对话时错误地新开编辑区页面或写入后台标签页。
+ */
+export function selectChatTarget(providers: readonly DshPanelProvider[]): DshPanelProvider | null {
+  let target: DshPanelProvider | null = null;
+  for (const provider of providers) {
+    if (!provider.isSurfaceVisible()) continue;
+    // 时间相同的情况下取数组靠后的面板（编辑区面板在侧边栏之后追加，便于新建后立即命中）
+    if (target === null || provider.getLastActiveAt() >= target.getLastActiveAt()) target = provider;
+  }
+  return target;
 }
