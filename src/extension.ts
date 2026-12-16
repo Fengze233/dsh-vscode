@@ -881,9 +881,26 @@ export function activate(context: vscode.ExtensionContext): void {
   // 图片降级 getter：dsh.image.fallback 驱动桥接客户端「非视觉模型自动降级」行为
   const imageFallbackGetter = (): boolean => readConfig().config.imageFallback;
   // URL 解析器：远程窗口经 vscode.env.asExternalUri 建立端口隧道，返回本地可达 URL；本地原样返回
-  const resolveExternalUrl = createUrlResolver({
+  const resolveUrl = createUrlResolver({
     asExternalUri: async (uri) => await vscode.env.asExternalUri(vscode.Uri.parse(uri.toString())),
   });
+
+  // 多个面板同时刷新时共享本轮解析，避免旧结果覆盖新映射。
+  let pendingPanel: { proxy: DshProxy; url: Promise<string> } | undefined;
+  const resolveExternalUrl = async (url: string): Promise<string> => {
+    const proxy = authProxy;
+    if (!proxy || url !== proxy.baseUrl) return resolveUrl(url);
+    if (pendingPanel?.proxy === proxy) return pendingPanel.url;
+    const pending = resolveUrl(url);
+    pendingPanel = { proxy, url: pending };
+    try {
+      const resolved = await pending;
+      if (proxy === authProxy) proxy.setPanelUrl(resolved);
+      return resolved;
+    } finally {
+      if (pendingPanel?.url === pending) pendingPanel = undefined;
+    }
+  };
 
   // 左右两侧各一个 provider 实例，共享同一 manager（服务状态一致）
   panelPrimary = new DshPanelProvider(

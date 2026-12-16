@@ -52,6 +52,8 @@ export interface DshProxy {
   port: number;
   /** 面板加载地址（http://127.0.0.1:<port>/） */
   baseUrl: string;
+  /** 更新 VS Code 为本代理解析的面板地址 */
+  setPanelUrl(url: string): void;
   /** 启动（监听 127.0.0.1 随机端口） */
   start(): Promise<void>;
   /** 停止并断开全部连接 */
@@ -77,30 +79,31 @@ const STRIP_RESPONSE_HEADERS = new Set(['set-cookie', 'connection', 'keep-alive'
 /**
  * 面板请求来源校验（防浏览器侧 CSRF / DNS rebinding）。
  *
- * 代理在本机随机端口注入 30 天会话 cookie，浏览器里任何网页只要能把请求发到该端口，
- * 就等价于拿到面板权限。两个必须成立的约束：
- * 1. Host 必须是「127.0.0.1:<代理端口>」或「localhost:<代理端口>」——DNS rebinding 的攻击页
- *    发来的 Host 是攻击者域名，直接拒绝；错误 Host 的健康检查/反向代理也会被挡。
- * 2. 携带 Origin 的请求必须与面板同源——浏览器跨站请求会带外部 Origin；本机非浏览器
- *    客户端通常不带 Origin，放行。
- * @param req 入站请求（http 请求与 WebSocket 升级共用）
- * @param port 代理已监听的端口；<=0 表示尚未就绪，一律拒绝
+ * VS Code 转发时可能改用另一个本机端口。只信任当前代理的 asExternalUri
+ * 返回的 HTTP 回环地址，不能从入站请求推断转发端口。
  */
-export function isPanelRequest(req: http.IncomingMessage, port: number): boolean {
+function isPanelHost(host: string, port: number, panelUrl?: string): boolean {
   if (!Number.isInteger(port) || port <= 0) return false;
-  const allowed = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-  const host = (req.headers.host ?? '').toLowerCase();
-  if (!allowed.has(host)) return false;
-  const origin = req.headers.origin;
-  if (origin === undefined) return true;
+  if (host === `127.0.0.1:${port}` || host === `localhost:${port}`) return true;
+  if (!panelUrl) return false;
   try {
-    const u = new URL(origin);
-    // 代理只承载 http 面板：https 等其它 scheme 的 Origin 不可能是本面板
-    if (u.protocol !== 'http:') return false;
-    return allowed.has(u.host.toLowerCase());
+    const u = new URL(panelUrl);
+    return u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname) &&
+      !u.username && !u.password && u.host === host;
   } catch {
-    return false; // Origin 不是合法 URL：按不可信处理
+    return false;
   }
+}
+
+export function isPanelRequest(
+  req: Pick<http.IncomingMessage, 'headers'>,
+  port: number,
+  panelUrl?: string,
+): boolean {
+  const host = (req.headers.host ?? '').toLowerCase();
+  if (!isPanelHost(host, port, panelUrl)) return false;
+  const origin = req.headers.origin;
+  return origin === undefined || origin === `http://${host}`;
 }
 
 /** 上游请求选项构造（host/port/path/headers 统一出口，测试注入用） */
@@ -148,12 +151,13 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
   let server: http.Server | null = null;
   let closed = false; // stop() 已调用：start() 若在停用竞态窗口完成监听，须立即关闭
   const state = { port: 0, baseUrl: '' };
+  let panelUrl: string | undefined;
   /** 活跃的 WebSocket 升级连接：Node 的 server.close()/closeAllConnections() 都不管 upgrade
    * 连接（升级后由用户负责），stop 时必须自行销毁，否则 close 永不回调 */
   const upgradeClients = new Set<Socket>();
 
   const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse, retry = false): void => {
-    if (!isPanelRequest(req, state.port)) {
+    if (!isPanelRequest(req, state.port, panelUrl)) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
       res.end('403：仅允许本机 VS Code 面板访问 DSH 代办。');
       return;
@@ -205,7 +209,7 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
   };
 
   const handleUpgrade = (req: http.IncomingMessage, clientSocket: Socket, head: Buffer): void => {
-    if (!isPanelRequest(req, state.port)) {
+    if (!isPanelRequest(req, state.port, panelUrl)) {
       clientSocket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
@@ -267,6 +271,9 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
     },
     get baseUrl() {
       return state.baseUrl;
+    },
+    setPanelUrl(url) {
+      panelUrl = url;
     },
     start: async () => {
       if (server !== null) return; // 幂等
