@@ -525,64 +525,6 @@ window.__ModuleLoader__.load({
       return readConversationSession(target) || resolveCurrentSessionId(dshCtx, lastSeenSessionId) || "";
     }
 
-    /** 诊断：把点击时能取到的会话/DOM/服务状态写到扩展 Output（跨文件夹 cwd 问题排查用，单行） */
-    function postClickDebug(target, filePath, sessionArg) {
-      try {
-        const parts = [];
-        parts.push("path=" + filePath);
-        parts.push("argSession=" + JSON.stringify(typeof sessionArg === "string" ? sessionArg : ""));
-        parts.push("domSession=" + JSON.stringify(readConversationSession(target) || ""));
-        parts.push("lastSeen=" + JSON.stringify(lastSeenSessionId));
-        parts.push("ctx=" + (dshCtx ? "yes" : "no"));
-        let hasGet = "no";
-        try { hasGet = dshCtx && typeof dshCtx.get === "function" ? "yes" : "no"; } catch { hasGet = "err"; }
-        parts.push("get=" + hasGet);
-        let sessionsProp = "missing";
-        try { sessionsProp = dshCtx && dshCtx.sessions ? "ok" : "missing"; } catch (err) { sessionsProp = "err:" + (err && err.message ? err.message : String(err)); }
-        parts.push("sessionsProp=" + sessionsProp);
-        let sessionsGet = "missing";
-        try { sessionsGet = hasGet === "yes" && dshCtx.get("sessions") ? "ok" : "missing"; } catch (err) { sessionsGet = "err:" + (err && err.message ? err.message : String(err)); }
-        parts.push("sessionsGet=" + sessionsGet);
-        let uiGet = "missing";
-        try { uiGet = hasGet === "yes" && dshCtx.get("uiWorkspace") ? "ok" : "missing"; } catch (err) { uiGet = "err:" + (err && err.message ? err.message : String(err)); }
-        parts.push("uiGet=" + uiGet);
-        let sel = "";
-        try { sel = resolveCurrentSessionId(dshCtx, "") || ""; } catch { sel = "err"; }
-        parts.push("uiSelection=" + JSON.stringify(sel));
-        const active = typeof sessionArg === "string" && sessionArg !== ""
-          ? sessionArg
-          : (resolveCurrentSessionId(dshCtx, lastSeenSessionId) || "");
-        let cwd;
-        let miss;
-        try {
-          cwd = resolveSessionCwd(dshCtx, active);
-          if (cwd === undefined) miss = cwdMissReason(dshCtx, active);
-        } catch (err) {
-          miss = "threw:" + (err && err.message ? err.message : String(err));
-        }
-        parts.push("active=" + JSON.stringify(active));
-        parts.push("cwd=" + JSON.stringify(cwd === undefined ? "" : cwd));
-        parts.push("miss=" + JSON.stringify(miss === undefined ? "" : miss));
-        try {
-          let sessions = null;
-          try { sessions = hasGet === "yes" ? dshCtx.get("sessions") : null; } catch { sessions = null; }
-          if (!sessions) { try { sessions = dshCtx ? dshCtx.sessions : null; } catch { sessions = null; } }
-          const byId = sessions && sessions.list && typeof sessions.list.getSnapshot === "function" ? sessions.list.getSnapshot().byId : null;
-          if (byId) {
-            const ids = Object.keys(byId);
-            parts.push("byIdCount=" + ids.length);
-            if (ids.length <= 8) parts.push("byId=" + ids.map((id) => id + ":" + (byId[id] && byId[id].cwd ? byId[id].cwd : "")).join(","));
-            parts.push("activeRow=" + (byId[active] ? "yes" : "no") + " rowCwd=" + (byId[active] && byId[active].cwd ? byId[active].cwd : ""));
-          } else parts.push("byId=missing");
-        } catch (err) {
-          parts.push("byIdErr=" + (err && err.message ? err.message : String(err)));
-        }
-        parent.postMessage({ kind: "debugLog", text: "[click-debug] " + parts.join(" | ") }, "*");
-      } catch {
-        /* 诊断失败不影响点击 */
-      }
-    }
-
     /** 点击目标所在的会话轮次（DSH ChatNodeSeat 上的 data-chat-turn，或 turn tail 的 data-turn-tail）；取不到返回 undefined */
     function readChatTurn(target) {
       try {
@@ -646,7 +588,6 @@ window.__ModuleLoader__.load({
               ? toolRow.getAttribute("data-tool")
               : "";
             const messageSessionId = clickSessionId(target);
-            postClickDebug(target, path, messageSessionId);
             if (isFileMutationTool(toolName)) void openChangedEntry(path, readChatTurn(target), messageSessionId);
             else postOpenFile(path, messageSessionId);
             return;
@@ -663,7 +604,6 @@ window.__ModuleLoader__.load({
             e.preventDefault();
             e.stopPropagation();
             const messageSessionId = clickSessionId(target);
-            postClickDebug(target, changedPath, messageSessionId);
             void openChangedEntry(changedPath, readChatTurn(target), messageSessionId);
             return;
           }

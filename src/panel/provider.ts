@@ -58,8 +58,6 @@ export interface PanelProviderUiOpts {
    * 绑定成功/失败都会回调一次（页面销毁时不会回调）。
    */
   onWorkspaceBootstrapAck?: (ok: boolean, reason?: string) => void;
-  /** 桥接诊断日志回调（点击文件时上报会话/DOM/cwd 解析信息；可选） */
-  onBridgeDebug?: (text: string) => void;
   /**
    * 用 VS Code 原生 diff 打开一个文件的改动（v0.6.0：会话里「本轮改动」卡片）。
    * before 是基线文本（git HEAD，新增文件为空串）；缺省时回退为直接打开文件。
@@ -435,10 +433,6 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeAck':
         // 握手回执：通知注入的回调（Task 7 据此评估桥接状态；version 供日志确认桥接代码版本）
         this.onBridgeAck?.(msg.ok, msg.version);
-        break;
-      case 'bridgeDebugLog':
-        // 桥接点击诊断信息 → 扩展输出通道（排查跨文件夹会话 cwd 用）
-        this.ui.onBridgeDebug?.(msg.text);
         break;
       case 'bridgeWorkspaceBootstrapAck':
         // v0.5.1：工作区绑定完成（成功或降级）→ 之后的重渲染不再下发 bootstrapWorkspace，

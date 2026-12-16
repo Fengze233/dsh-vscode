@@ -2,7 +2,7 @@
 
 ### 修复
 
-- **跨文件夹历史会话点击文件时路径前缀错误**：从侧栏直接打开另一个文件夹的历史会话时（没有发 prompt、也没有 summary 请求），桥接的 `lastSeenSessionId` 为空或仍是上一个会话，`resolveSessionCwd` 取不到 cwd，扩展就退回当前 VS Code 工作区根目录去拼接相对路径，点击工具行文件会报「找不到文件：<当前工作区>\...」。现在点击文件时**优先从点击位置最近的 `[data-conversation-session]` 容器读取当前会话 id**（DSH 的 `ConversationContent` 渲染时写入），其次才用 `uiWorkspace.selection` 快照，最后退回 `lastSeenSessionId`；再用会话 id 查 cwd。`resolveSessionCwd` 增加了兜底：`ctx.sessions` 属性访问抛错时改用 `ctx.get('sessions')`，会话行没有 cwd 时退回该会话所属工作区目录（`workspaces.list`）。并在点击时向 DSH 输出通道写一行 `[click-debug]` 诊断（仅排查用）。老版本 DSH 没有这些结构时退回原行为。
+- **跨文件夹历史会话点击文件时路径前缀错误**：从侧栏直接打开另一个文件夹的历史会话时，桥接的 `lastSeenSessionId` 为空或仍是上一个会话；并且 cordis 插件上下文未声明 inject 时，访问 `ctx.sessions` 属性会直接抛错（`cannot get property "sessions" without inject`），原 `resolveSessionCwd` 因此失败、被捕获后 cwd 为空，扩展就退回当前 VS Code 工作区根目录拼接工具行里的相对路径（改动卡片因为带的是隐藏 span 里的绝对路径，所以不受影响）。现在：点击文件时优先从点击位置最近的 `[data-conversation-session]` 容器读取当前会话 id（DSH 的 `ConversationContent` 渲染时写入），其次用 `uiWorkspace.selection` 快照，最后退回 `lastSeenSessionId`；`resolveSessionCwd` 改用 `ctx.get('sessions')` 取会话服务（`ctx.sessions` 访问失败也继续），会话行没有 cwd 时退回所属工作区目录；各层均防御式取值。老版本 DSH 没有这些结构时退回原行为。
 
 ### 测试
 

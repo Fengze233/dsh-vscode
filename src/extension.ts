@@ -807,8 +807,6 @@ export function activate(context: vscode.ExtensionContext): void {
       void context.globalState.update(MIC_HINT_DISMISSED_KEY, true);
       refreshPanels(); // 重渲染：提示块从 DOM 里去掉
     },
-    // 桥接点击诊断日志（排查跨文件夹会话 cwd 用）写进输出通道
-    onBridgeDebug: (text) => appendLog(text),
     // 只有新开的编辑区标签页传这个 getter（provider 收到绑定完成回执后停止下发）；侧边栏/恢复的标签页不传
     ...(bootstrapWorkspace === undefined ? {} : { bootstrapWorkspace }),
     // v0.5.1：绑定结果写进输出通道（DSH: 复制日志 可见），失败原因由桥接带回

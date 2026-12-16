@@ -1299,13 +1299,14 @@ test('跨文件夹历史会话：点击文件链接按「当前显示会话」�
   }
 });
 
-test('跨文件夹历史会话：DOM 的 data-conversation-session 优先于 uiWorkspace/lastSeen 取 cwd', async () => {
+test('跨文件夹历史会话：DOM 的 data-conversation-session 优先于 uiWorkspace/lastSeen 取 cwd（sessions 属性访问抛错时走 ctx.get）', async () => {
   const byId = {
     'dom-session': { cwd: '/dom/project' },
     's-other': { cwd: '/other/project' },
   };
   const ctx = {
-    sessions: { list: { getSnapshot: () => ({ byId }) } },
+    // 复现 cordis 真实行为：未 inject 的插件上下文访问 ctx.sessions 属性会抛错
+    get sessions(): never { throw new Error('cannot get property "sessions" without inject'); },
     get: (name: string) => {
       if (name === 'uiWorkspace') return { selection: { getSnapshot: () => ({ sessionId: 's-other' }) } };
       if (name === 'sessions') return { list: { getSnapshot: () => ({ byId }) } };
