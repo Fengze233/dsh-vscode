@@ -9,6 +9,7 @@ import {
   buildOpenFileMessage,
   cwdMissReason,
   resolveSessionCwd,
+  resolveCurrentSessionId,
   buildSyncWorkspaceAck,
   buildCopyTextMessage,
   buildCopyTextAck,
@@ -237,6 +238,69 @@ test('resolveSessionCwd 从 ctx 安全取会话 cwd，任何一层缺失都返�
   assert.equal(resolveSessionCwd(undefined, 's1'), undefined);
   assert.equal(resolveSessionCwd({ sessions: {} } as never, 's1'), undefined);
   assert.equal(resolveSessionCwd({} as never, 's1'), undefined);
+});
+
+test('resolveSessionCwd / cwdMissReason 兼容 ctx.get("sessions")（没有 ctx.sessions 属性时）', () => {
+  const ctx = {
+    get: (name: string) => (name === 'sessions'
+      ? { list: { getSnapshot: () => ({ byId: { s1: { cwd: '/proj' } } }) } }
+      : undefined),
+  };
+  assert.equal(resolveSessionCwd(ctx, 's1'), '/proj');
+  assert.equal(cwdMissReason(ctx, 's2'), 'session-not-in-list');
+});
+
+test('resolveSessionCwd：ctx.sessions 抛错时用 ctx.get；会话行缺 cwd 时退回所属工作区目录', () => {
+  const throwingCtx = {
+    get sessions(): never { throw new Error('not injected'); },
+    get: (name: string) => (name === 'sessions'
+      ? { list: { getSnapshot: () => ({ byId: { s1: { cwd: '/proj' } } }) } }
+      : undefined),
+  };
+  assert.equal(resolveSessionCwd(throwingCtx, 's1'), '/proj');
+
+  const wsCtx = {
+    sessions: { list: { getSnapshot: () => ({ byId: { s1: {} } }) } },
+    get: (name: string) => {
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { s1: {} } }) } };
+      if (name === 'workspaces') {
+        return { list: { getSnapshot: () => ({ items: [{ path: '/ws/proj', sessionIds: ['s1', 's2'] }] }) } };
+      }
+      return undefined;
+    },
+  };
+  assert.equal(resolveSessionCwd(wsCtx, 's1'), '/ws/proj');
+  assert.equal(resolveSessionCwd(wsCtx, 's3'), undefined);
+});
+
+test('resolveCurrentSessionId：ctx.get 抛错仍尝试 ctx.uiWorkspace；都没有则退回 fallback', () => {
+  const ctx = {
+    get: () => { throw new Error('not injected'); },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: 's9' }) } },
+  };
+  assert.equal(resolveCurrentSessionId(ctx, 's1'), 's9');
+  assert.equal(resolveCurrentSessionId({ get: () => { throw new Error('x'); }, uiWorkspace: undefined }, 's1'), 's1');
+});
+
+test('resolveCurrentSessionId 从 uiWorkspace.selection 取当前显示的会话，缺失/出错退回 fallback', () => {
+  const uiCtx = (selection: unknown) => ({
+    get: (name: string) => (name === 'uiWorkspace' ? { selection } : undefined),
+  });
+  const store = (snap: unknown) => ({ getSnapshot: () => snap });
+  // DSH UiWorkspaceService.replaceMain() 选会话时写入 selection.set({ sessionId })
+  assert.equal(resolveCurrentSessionId(uiCtx(store({ sessionId: 's2' })), 's1'), 's2');
+  // cordis 也支持直接属性访问
+  assert.equal(resolveCurrentSessionId({ uiWorkspace: { selection: store({ sessionId: 's3' }) } }, 's1'), 's3');
+  // 没有选择 / 空 id / 取不到 / 抛错 → fallback（旧行为）
+  assert.equal(resolveCurrentSessionId(uiCtx(store({})), 's1'), 's1');
+  assert.equal(resolveCurrentSessionId(uiCtx(store({ sessionId: '' })), 's1'), 's1');
+  assert.equal(resolveCurrentSessionId(uiCtx(undefined), 's1'), 's1');
+  assert.equal(resolveCurrentSessionId(undefined, 's1'), 's1');
+  assert.equal(resolveCurrentSessionId({ get: () => { throw new Error('boom'); } }, 's1'), 's1');
+  assert.equal(
+    resolveCurrentSessionId({ get: () => ({ selection: { getSnapshot: () => { throw new Error('boom'); } } }) }, undefined),
+    undefined,
+  );
 });
 
 test('buildSyncWorkspaceAck 构造回执', () => {

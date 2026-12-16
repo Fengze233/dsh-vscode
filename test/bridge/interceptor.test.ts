@@ -47,6 +47,8 @@ function loadBridge(opts: {
   autoSnapshotAck?: boolean
   /** 模拟扩展对 snapshotStateQuery 的元数据回执（没有快照返回 []） */
   snapshotIndices?: (sessionId: string, seq: number) => number[]
+  /** 模拟 DSH 客户端根上下文（uiWorkspace.selection / sessions.list 等），用于 cwd 相关测试 */
+  ctx?: unknown
 }) {
   const outDir = join(tmpdir(), 'dsh-bridge-it-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8));
   // 静默构建（buildBridgeClient 会 console.log 一行，避免污染 node --test 的 TAP 流——
@@ -200,10 +202,12 @@ function loadBridge(opts: {
     parentMessages,
     emitWin,
     emitDoc,
-    /** 执行 factory 并返回 module.exports（应用实例） */
+    /** 执行 factory 并返回 module.exports（应用实例）；opts.ctx 存在时同时调用 apply(ctx) 注入 DSH 上下文 */
     apply() {
       const req = (id: string) => { throw new Error('unexpected require: ' + id); };
-      return loadedPlugin.factory(req);
+      const mod = loadedPlugin.factory(req);
+      if (opts.ctx !== undefined && mod && typeof mod.apply === 'function') mod.apply(opts.ctx);
+      return mod;
     },
   };
 }
@@ -1242,6 +1246,94 @@ test('页面获得焦点或指针交互时向父页面发送 panelFocus（200ms 
     b.emitDoc('pointerdown', {});
     const focuses = b.parentMessages.filter((m: any) => m.kind === 'panelFocus');
     assert.equal(focuses.length, 1, '节流窗口内只发送一次 panelFocus');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('跨文件夹历史会话：点击文件链接按「当前显示会话」的 cwd 解析，而不是空/旧会话或 VS Code 工作区根', async () => {
+  const byId = {
+    'old-session': { cwd: '/old/folder' },
+    's-other': { cwd: '/other/project' },
+  };
+  const ctx = {
+    sessions: { list: { getSnapshot: () => ({ byId }) } },
+    get: (name: string) => {
+      if (name === 'uiWorkspace') return { selection: { getSnapshot: () => ({ sessionId: 's-other' }) } };
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId }) } };
+      return undefined;
+    },
+  };
+  const b = loadBridge({ fetch: async () => jsonResponse({}), ctx });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    // 没有 prompt、也没有 summary 请求 → lastSeenSessionId 仍是空串（复现 bug 场景）
+    const clickTool = (tool: string) => {
+      const row = { getAttribute: (name: string) => (name === 'data-tool' ? tool : null) };
+      const button: any = {
+        textContent: 'src/a.ts',
+        getAttribute: () => null,
+        closest: (sel: string) => {
+          if (sel === 'a') return null;
+          if (sel === '[data-tool]') return row;
+          return button;
+        },
+      };
+      b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    };
+    clickTool('read');
+    await new Promise((r) => setTimeout(r, 20));
+    const files = b.parentMessages.filter((m: any) => m.kind === 'openFile');
+    assert.equal(files.length, 1);
+    assert.equal(files[0].path, 'src/a.ts');
+    assert.equal(files[0].cwd, '/other/project', '应使用当前显示会话的 cwd，而不是 lastSeenSessionId');
+
+    clickTool('edit');
+    await new Promise((r) => setTimeout(r, 30));
+    const diffs = b.parentMessages.filter((m: any) => m.kind === 'openDiff');
+    assert.equal(diffs.length, 1);
+    assert.equal(diffs[0].cwd, '/other/project');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('跨文件夹历史会话：DOM 的 data-conversation-session 优先于 uiWorkspace/lastSeen 取 cwd（sessions 属性访问抛错时走 ctx.get）', async () => {
+  const byId = {
+    'dom-session': { cwd: '/dom/project' },
+    's-other': { cwd: '/other/project' },
+  };
+  const ctx = {
+    // 复现 cordis 真实行为：未 inject 的插件上下文访问 ctx.sessions 属性会抛错
+    get sessions(): never { throw new Error('cannot get property "sessions" without inject'); },
+    get: (name: string) => {
+      if (name === 'uiWorkspace') return { selection: { getSnapshot: () => ({ sessionId: 's-other' }) } };
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId }) } };
+      return undefined;
+    },
+  };
+  const b = loadBridge({ fetch: async () => jsonResponse({}), ctx });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const convNode = { getAttribute: (name: string) => (name === 'data-conversation-session' ? 'dom-session' : null) };
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'read' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        if (sel === '[data-conversation-session]') return convNode;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    const files = b.parentMessages.filter((m: any) => m.kind === 'openFile');
+    assert.equal(files.length, 1);
+    assert.equal(files[0].cwd, '/dom/project', '点击所在会话的 DOM 归属优先');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }

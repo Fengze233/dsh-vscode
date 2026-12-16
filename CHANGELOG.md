@@ -1,3 +1,13 @@
+## [Unreleased]
+
+### 修复
+
+- **跨文件夹历史会话点击文件时路径前缀错误**：从侧栏直接打开另一个文件夹的历史会话时，桥接的 `lastSeenSessionId` 为空或仍是上一个会话；并且 cordis 插件上下文未声明 inject 时，访问 `ctx.sessions` 属性会直接抛错（`cannot get property "sessions" without inject`），原 `resolveSessionCwd` 因此失败、被捕获后 cwd 为空，扩展就退回当前 VS Code 工作区根目录拼接工具行里的相对路径（改动卡片因为带的是隐藏 span 里的绝对路径，所以不受影响）。现在：点击文件时优先从点击位置最近的 `[data-conversation-session]` 容器读取当前会话 id（DSH 的 `ConversationContent` 渲染时写入），其次用 `uiWorkspace.selection` 快照，最后退回 `lastSeenSessionId`；`resolveSessionCwd` 改用 `ctx.get('sessions')` 取会话服务（`ctx.sessions` 访问失败也继续），会话行没有 cwd 时退回所属工作区目录；各层均防御式取值。老版本 DSH 没有这些结构时退回原行为。
+
+### 测试
+
+测试用例共 485 个；本地 Windows 验证 483 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
+
 ## [0.5.4] - 2026-12-15
 
 ### 新增
