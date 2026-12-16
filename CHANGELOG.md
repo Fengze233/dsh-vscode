@@ -1,3 +1,13 @@
+## [Unreleased]
+
+### 修复
+
+- **跨文件夹历史会话点击文件时路径前缀错误**：从侧栏直接打开另一个文件夹的历史会话时（没有发 prompt、也没有 summary 请求），桥接的 `lastSeenSessionId` 为空或仍是上一个会话，`resolveSessionCwd` 取不到 cwd，扩展就退回当前 VS Code 工作区根目录去拼接相对路径，点击工具行文件会报「找不到文件：<当前工作区>\...」。现在点击文件时优先从 DSH 客户端的 `uiWorkspace.selection` 快照取「当前显示的会话 id」（DSH 在切换会话时写入，持久化名 `dsh.sessions.current`），再用它查会话 cwd；同时 `resolveSessionCwd` / `cwdMissReason` 兼容通过 `ctx.get('sessions')` 访问会话服务。老版本 DSH 没有这些结构时退回原行为。
+
+### 测试
+
+测试用例共 482 个；本地 Windows 验证 480 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
+
 ## [0.5.4] - 2026-12-15
 
 ### 新增

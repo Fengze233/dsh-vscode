@@ -80,6 +80,9 @@ export function cwdMissReason(ctx: unknown, sessionId: unknown): string;
  */
 export function resolveSessionCwd(ctx: unknown, sessionId: unknown): string | undefined;
 
+/** 当前「正在显示」的会话 id（uiWorkspace.selection 快照）；取不到退回 fallback */
+export function resolveCurrentSessionId(ctx: unknown, fallback?: string): string | undefined;
+
 /**
  * 从 bridgeHello 取 VS Code 工作区绑定请求（v0.5.1）：
  * 只有 bootstrapWorkspace === true 且 workspaceRoot 为非空字符串时返回路径，否则 null。

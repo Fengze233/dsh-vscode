@@ -118,7 +118,8 @@ export function isTextChangesDiff(value) {
 export function cwdMissReason(ctx, sessionId) {
   try {
     if (!ctx) return 'no-ctx';
-    const list = ctx.sessions && ctx.sessions.list;
+    const sessions = sessionsService(ctx);
+    const list = sessions && sessions.list;
     if (!list || typeof list.getSnapshot !== 'function') return 'no-sessions-api';
     if (typeof sessionId !== 'string' || sessionId === '') return 'no-session-id';
     const byId = list.getSnapshot().byId;
@@ -131,6 +132,43 @@ export function cwdMissReason(ctx, sessionId) {
   }
 }
 
+/** 取会话控制器服务：优先 ctx.sessions（cordis 属性访问），老/新版本都兼容 ctx.get('sessions') */
+function sessionsService(ctx) {
+  if (!ctx) return undefined;
+  if (ctx.sessions) return ctx.sessions;
+  try {
+    return typeof ctx.get === 'function' ? ctx.get('sessions') : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 当前「正在显示」的会话 id（DSH 的 uiWorkspace.selection 快照）。
+ *
+ * DSH 客户端在打开/切换会话时由 UiWorkspaceService.replaceMain() 写入
+ * `selection.set({ sessionId, subagentAddress? })`（持久化名 `dsh.sessions.current`）；
+ * 而桥接的 lastSeenSessionId 只在收到 prompt / summary 请求时更新——直接点侧栏切到
+ * 一个历史会话时它可能是空的或上一个会话的。点击文件时必须用当前显示的会话取 cwd，
+ * 否则扩展会退回 VS Code 工作区根目录（issue：跨文件夹会话路径前缀错误）。
+ *
+ * 防御式取值：任何一层缺失/抛错都退回 fallback（旧行为）。
+ */
+export function resolveCurrentSessionId(ctx, fallback) {
+  const fb = typeof fallback === 'string' && fallback !== '' ? fallback : undefined;
+  try {
+    if (!ctx) return fb;
+    const viaGet = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined;
+    const service = viaGet !== undefined && viaGet !== null ? viaGet : ctx.uiWorkspace;
+    const selection = service && typeof service === 'object' ? service.selection : undefined;
+    const snap = selection && typeof selection.getSnapshot === 'function' ? selection.getSnapshot() : undefined;
+    const id = snap && typeof snap.sessionId === 'string' && snap.sessionId !== '' ? snap.sessionId : undefined;
+    return id !== undefined ? id : fb;
+  } catch {
+    return fb;
+  }
+}
+
 /**
  * 从 DSH 客户端根上下文里安全取「当前会话的工作目录」（issue #32）。
  *
@@ -140,8 +178,9 @@ export function cwdMissReason(ctx, sessionId) {
  */
 export function resolveSessionCwd(ctx, sessionId) {
   if (!ctx || typeof sessionId !== 'string' || sessionId === '') return undefined;
-  const byId = ctx.sessions && ctx.sessions.list && typeof ctx.sessions.list.getSnapshot === 'function'
-    ? ctx.sessions.list.getSnapshot().byId
+  const sessions = sessionsService(ctx);
+  const byId = sessions && sessions.list && typeof sessions.list.getSnapshot === 'function'
+    ? sessions.list.getSnapshot().byId
     : undefined;
   const cwd = byId && byId[sessionId] ? byId[sessionId].cwd : undefined;
   return typeof cwd === 'string' && cwd !== '' ? cwd : undefined;

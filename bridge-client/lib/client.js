@@ -470,11 +470,14 @@ window.__ModuleLoader__.load({
     function postPathMessage(filePath, build) {
       let sessionCwd;
       let cwdMiss;
+      // 用「当前显示的会话」取 cwd：lastSeenSessionId 只由 prompt / summary 更新，
+      // 直接点侧栏切到历史会话时它可能是空的或上一个会话（跨文件夹时路径会错拼到 VS Code 工作区根）。
+      const activeSessionId = resolveCurrentSessionId(dshCtx, lastSeenSessionId);
       try {
-        sessionCwd = resolveSessionCwd(dshCtx, lastSeenSessionId);
+        sessionCwd = resolveSessionCwd(dshCtx, activeSessionId);
         // 取不到时记录「卡在哪一步」：扩展侧的提示会把它一并显示出来，
         // 用户无需开 DevTools 就能反馈（no-ctx = cordis 未注入上下文）。
-        if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, lastSeenSessionId);
+        if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, activeSessionId);
       } catch (err) {
         cwdMiss = 'resolver-threw';
         console.log("[dsh-vscode-bridge] resolveSessionCwd failed; open without cwd", err);
@@ -1042,7 +1045,7 @@ window.__ModuleLoader__.load({
 
     /** 按点击路径 + 点击所在轮次定位文件坐标；没有精确轮次时退回「含该路径的最近一轮」 */
     async function locateTurnEntry(filePath, turn) {
-      const sessionId = lastSeenSessionId;
+      const sessionId = resolveCurrentSessionId(dshCtx, lastSeenSessionId);
       if (sessionId === "") return null;
       const records = recentSummaries.get(sessionId);
       if (records === undefined || records.length === 0) return null;
