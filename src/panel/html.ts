@@ -53,6 +53,8 @@ export type PanelMessage =
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
   | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
+  /** 桥接诊断日志（点击文件时上报会话/DOM/cwd 解析信息，写到 DSH 输出通道） */
+  | { type: 'bridgeDebugLog'; text: string }
   /** 「本轮改动」/ 修改类工具行：用 VS Code diff 打开（优先持久化全文快照 → DSH turn 快照 → git HEAD） */
   | {
       type: 'bridgeOpenDiff';
@@ -356,6 +358,11 @@ if (iframeEl) {
     }
     // 打开外链：转发给扩展 → vscode.env.openExternal
     if (d && d.kind === 'openExternal' && typeof d.url === 'string') { vscode.postMessage({ type: 'bridgeOpenExternal', url: d.url }); return; }
+    // 桥接诊断日志：转发给扩展写入 DSH 输出通道
+    if (d && d.kind === 'debugLog' && typeof d.text === 'string') {
+      vscode.postMessage({ type: 'bridgeDebugLog', text: d.text.slice(0, 4000) });
+      return;
+    }
     // 打开文件：转发给扩展 → showTextDocument（携带可选 cwd）
     if (d && d.kind === 'openFile' && typeof d.path === 'string') {
       vscode.postMessage({

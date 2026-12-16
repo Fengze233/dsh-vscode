@@ -135,9 +135,43 @@ export function cwdMissReason(ctx, sessionId) {
 /** 取会话控制器服务：优先 ctx.sessions（cordis 属性访问），老/新版本都兼容 ctx.get('sessions') */
 function sessionsService(ctx) {
   if (!ctx) return undefined;
-  if (ctx.sessions) return ctx.sessions;
+  try {
+    if (ctx.sessions) return ctx.sessions;
+  } catch {
+    /* cordis 未注入的服务属性访问可能抛错：继续尝试 ctx.get */
+  }
   try {
     return typeof ctx.get === 'function' ? ctx.get('sessions') : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 从工作区列表里找该会话所属工作区目录（sessions 行没有 cwd 时的兜底） */
+function workspacePathForSession(ctx, sessionId) {
+  try {
+    let workspaces;
+    try {
+      workspaces = typeof ctx.get === 'function' ? ctx.get('workspaces') : undefined;
+    } catch {
+      workspaces = undefined;
+    }
+    if (!workspaces) {
+      try {
+        workspaces = ctx.workspaces;
+      } catch {
+        workspaces = undefined;
+      }
+    }
+    const snap = workspaces && workspaces.list && typeof workspaces.list.getSnapshot === 'function'
+      ? workspaces.list.getSnapshot()
+      : undefined;
+    const items = snap && Array.isArray(snap.items) ? snap.items : [];
+    for (const item of items) {
+      if (!item || typeof item.path !== 'string' || item.path === '') continue;
+      if (Array.isArray(item.sessionIds) && item.sessionIds.includes(sessionId)) return item.path;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -156,17 +190,29 @@ function sessionsService(ctx) {
  */
 export function resolveCurrentSessionId(ctx, fallback) {
   const fb = typeof fallback === 'string' && fallback !== '' ? fallback : undefined;
+  if (!ctx) return fb;
+  let service;
   try {
-    if (!ctx) return fb;
-    const viaGet = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined;
-    const service = viaGet !== undefined && viaGet !== null ? viaGet : ctx.uiWorkspace;
-    const selection = service && typeof service === 'object' ? service.selection : undefined;
-    const snap = selection && typeof selection.getSnapshot === 'function' ? selection.getSnapshot() : undefined;
-    const id = snap && typeof snap.sessionId === 'string' && snap.sessionId !== '' ? snap.sessionId : undefined;
-    return id !== undefined ? id : fb;
+    service = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : undefined;
   } catch {
-    return fb;
+    service = undefined;
   }
+  if (!service) {
+    try {
+      service = ctx.uiWorkspace;
+    } catch {
+      service = undefined;
+    }
+  }
+  let snap;
+  try {
+    const selection = service && typeof service === 'object' ? service.selection : undefined;
+    snap = selection && typeof selection.getSnapshot === 'function' ? selection.getSnapshot() : undefined;
+  } catch {
+    snap = undefined;
+  }
+  const id = snap && typeof snap.sessionId === 'string' && snap.sessionId !== '' ? snap.sessionId : undefined;
+  return id !== undefined ? id : fb;
 }
 
 /**
@@ -178,12 +224,20 @@ export function resolveCurrentSessionId(ctx, fallback) {
  */
 export function resolveSessionCwd(ctx, sessionId) {
   if (!ctx || typeof sessionId !== 'string' || sessionId === '') return undefined;
-  const sessions = sessionsService(ctx);
-  const byId = sessions && sessions.list && typeof sessions.list.getSnapshot === 'function'
-    ? sessions.list.getSnapshot().byId
-    : undefined;
-  const cwd = byId && byId[sessionId] ? byId[sessionId].cwd : undefined;
-  return typeof cwd === 'string' && cwd !== '' ? cwd : undefined;
+  let byId;
+  try {
+    const sessions = sessionsService(ctx);
+    byId = sessions && sessions.list && typeof sessions.list.getSnapshot === 'function'
+      ? sessions.list.getSnapshot().byId
+      : undefined;
+  } catch {
+    byId = undefined;
+  }
+  const row = byId && byId[sessionId] ? byId[sessionId] : undefined;
+  const cwd = row ? row.cwd : undefined;
+  if (typeof cwd === 'string' && cwd !== '') return cwd;
+  // sessions 列表的 cwd 缺失/读取失败时，退回该会话所属工作区的目录
+  return workspacePathForSession(ctx, sessionId);
 }
 
 /**

@@ -250,6 +250,38 @@ test('resolveSessionCwd / cwdMissReason 兼容 ctx.get("sessions")（没有 ctx.
   assert.equal(cwdMissReason(ctx, 's2'), 'session-not-in-list');
 });
 
+test('resolveSessionCwd：ctx.sessions 抛错时用 ctx.get；会话行缺 cwd 时退回所属工作区目录', () => {
+  const throwingCtx = {
+    get sessions(): never { throw new Error('not injected'); },
+    get: (name: string) => (name === 'sessions'
+      ? { list: { getSnapshot: () => ({ byId: { s1: { cwd: '/proj' } } }) } }
+      : undefined),
+  };
+  assert.equal(resolveSessionCwd(throwingCtx, 's1'), '/proj');
+
+  const wsCtx = {
+    sessions: { list: { getSnapshot: () => ({ byId: { s1: {} } }) } },
+    get: (name: string) => {
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId: { s1: {} } }) } };
+      if (name === 'workspaces') {
+        return { list: { getSnapshot: () => ({ items: [{ path: '/ws/proj', sessionIds: ['s1', 's2'] }] }) } };
+      }
+      return undefined;
+    },
+  };
+  assert.equal(resolveSessionCwd(wsCtx, 's1'), '/ws/proj');
+  assert.equal(resolveSessionCwd(wsCtx, 's3'), undefined);
+});
+
+test('resolveCurrentSessionId：ctx.get 抛错仍尝试 ctx.uiWorkspace；都没有则退回 fallback', () => {
+  const ctx = {
+    get: () => { throw new Error('not injected'); },
+    uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: 's9' }) } },
+  };
+  assert.equal(resolveCurrentSessionId(ctx, 's1'), 's9');
+  assert.equal(resolveCurrentSessionId({ get: () => { throw new Error('x'); }, uiWorkspace: undefined }, 's1'), 's1');
+});
+
 test('resolveCurrentSessionId 从 uiWorkspace.selection 取当前显示的会话，缺失/出错退回 fallback', () => {
   const uiCtx = (selection: unknown) => ({
     get: (name: string) => (name === 'uiWorkspace' ? { selection } : undefined),
