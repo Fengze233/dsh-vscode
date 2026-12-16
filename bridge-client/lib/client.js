@@ -467,12 +467,14 @@ window.__ModuleLoader__.load({
     // 相对路径才能按会话目录解析（issue #32）；取不到时退回工作区根兜底。
     // 取 cwd 只为「相对路径按会话目录解析」：DSH 页面结构变化时不能让整个点击变哑，
     // 因此取值包一层 try/catch，失败就按旧行为（不带 cwd）转发。
-    function postPathMessage(filePath, build) {
+    function postPathMessage(filePath, build, sessionId) {
       let sessionCwd;
       let cwdMiss;
-      // 用「当前显示的会话」取 cwd：lastSeenSessionId 只由 prompt / summary 更新，
-      // 直接点侧栏切到历史会话时它可能是空的或上一个会话（跨文件夹时路径会错拼到 VS Code 工作区根）。
-      const activeSessionId = resolveCurrentSessionId(dshCtx, lastSeenSessionId);
+      // 优先用点击位置所在会话（ConversationContent 的 data-conversation-session，或调用方传入）；
+      // 其次才从 DSH 的当前选中会话取；lastSeenSessionId 只由 prompt / summary 更新，切历史会话时可能为空/旧会话。
+      const activeSessionId = typeof sessionId === "string" && sessionId !== ""
+        ? sessionId
+        : resolveCurrentSessionId(dshCtx, lastSeenSessionId);
       try {
         sessionCwd = resolveSessionCwd(dshCtx, activeSessionId);
         // 取不到时记录「卡在哪一步」：扩展侧的提示会把它一并显示出来，
@@ -488,17 +490,39 @@ window.__ModuleLoader__.load({
       parent.postMessage(build(filePath, sessionCwd, cwdMiss), "*");
     }
 
-    function postOpenFile(filePath) {
-      postPathMessage(filePath, buildOpenFileMessage);
+    function postOpenFile(filePath, sessionId) {
+      postPathMessage(filePath, buildOpenFileMessage, sessionId);
     }
 
-    function postOpenDiff(filePath) {
-      postPathMessage(filePath, buildOpenDiffMessage);
+    function postOpenDiff(filePath, sessionId) {
+      postPathMessage(filePath, buildOpenDiffMessage, sessionId);
     }
 
     /** 带上 DSH 的 turn 快照比较（{before, after, hunks, coarse}）与轮次坐标一起转发 */
-    function postOpenDiffWith(filePath, diff, snapshot) {
-      postPathMessage(filePath, (path, cwd, missReason) => buildOpenDiffMessage(path, cwd, missReason, diff, snapshot));
+    function postOpenDiffWith(filePath, diff, snapshot, sessionId) {
+      postPathMessage(filePath, (path, cwd, missReason) => buildOpenDiffMessage(path, cwd, missReason, diff, snapshot), sessionId);
+    }
+
+    /**
+     * 点击目标所在会话的 id（DSH ConversationContent 容器上的 data-conversation-session）。
+     * 切到另一个文件夹的历史会话时，桥接的 lastSeenSessionId / uiWorkspace.selection 可能还没跟上，
+     * DOM 上的会话归属是最直接的依据；取不到返回 undefined（调用方继续退回其他来源）。
+     */
+    function readConversationSession(target) {
+      try {
+        if (typeof target.closest !== "function") return undefined;
+        const node = target.closest("[data-conversation-session]");
+        if (node === null || node === undefined || typeof node.getAttribute !== "function") return undefined;
+        const raw = node.getAttribute("data-conversation-session");
+        return typeof raw === "string" && raw !== "" ? raw : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
+    /** 点击目标的会话 id：优先 DOM 上的会话归属，其次当前选中会话，最后 lastSeenSessionId */
+    function clickSessionId(target) {
+      return readConversationSession(target) || resolveCurrentSessionId(dshCtx, lastSeenSessionId) || "";
     }
 
     /** 点击目标所在的会话轮次（DSH ChatNodeSeat 上的 data-chat-turn，或 turn tail 的 data-turn-tail）；取不到返回 undefined */
@@ -563,8 +587,9 @@ window.__ModuleLoader__.load({
             const toolName = toolRow !== null && toolRow !== undefined && typeof toolRow.getAttribute === "function"
               ? toolRow.getAttribute("data-tool")
               : "";
-            if (isFileMutationTool(toolName)) void openChangedEntry(path, readChatTurn(target));
-            else postOpenFile(path);
+            const messageSessionId = clickSessionId(target);
+            if (isFileMutationTool(toolName)) void openChangedEntry(path, readChatTurn(target), messageSessionId);
+            else postOpenFile(path, messageSessionId);
             return;
           }
         }
@@ -578,7 +603,7 @@ window.__ModuleLoader__.load({
           if (changedPath !== null && changedPath !== "") {
             e.preventDefault();
             e.stopPropagation();
-            void openChangedEntry(changedPath, readChatTurn(target));
+            void openChangedEntry(changedPath, readChatTurn(target), clickSessionId(target));
             return;
           }
         }
@@ -1044,8 +1069,10 @@ window.__ModuleLoader__.load({
     }
 
     /** 按点击路径 + 点击所在轮次定位文件坐标；没有精确轮次时退回「含该路径的最近一轮」 */
-    async function locateTurnEntry(filePath, turn) {
-      const sessionId = resolveCurrentSessionId(dshCtx, lastSeenSessionId);
+    async function locateTurnEntry(filePath, turn, clickedSessionId) {
+      const sessionId = typeof clickedSessionId === "string" && clickedSessionId !== ""
+        ? clickedSessionId
+        : resolveCurrentSessionId(dshCtx, lastSeenSessionId);
       if (sessionId === "") return null;
       const records = recentSummaries.get(sessionId);
       if (records === undefined || records.length === 0) return null;
@@ -1087,18 +1114,18 @@ window.__ModuleLoader__.load({
      * 若扩展已确认这轮该文件有持久化全文快照 → 直接带坐标转发（快路径，不请求 Host）；
      * 否则才取 Host 的 diff 作为回退（之后仍会尝试全文快照，再退回 git 基线）。
      */
-    async function openChangedEntry(filePath, turn) {
-      const ref = await locateTurnEntry(filePath, turn);
+    async function openChangedEntry(filePath, turn, clickedSessionId) {
+      const ref = await locateTurnEntry(filePath, turn, clickedSessionId);
       if (ref === null) {
-        postOpenDiff(filePath);
+        postOpenDiff(filePath, clickedSessionId);
         return;
       }
       if (isSnapshotKnown(ref)) {
-        postOpenDiffWith(filePath, undefined, ref);
+        postOpenDiffWith(filePath, undefined, ref, clickedSessionId);
         return;
       }
       const diff = await fetchChangesDiff(ref.sessionId, ref.seq, ref.index);
-      postOpenDiffWith(filePath, diff, ref);
+      postOpenDiffWith(filePath, diff, ref, clickedSessionId);
     }
 
     /** 向扩展宿主取缓存；超时/无缓存解析为 null（不阻塞页面原有的 404 路径） */

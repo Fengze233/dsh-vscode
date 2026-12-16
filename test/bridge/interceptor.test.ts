@@ -1298,3 +1298,42 @@ test('跨文件夹历史会话：点击文件链接按「当前显示会话」�
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('跨文件夹历史会话：DOM 的 data-conversation-session 优先于 uiWorkspace/lastSeen 取 cwd', async () => {
+  const byId = {
+    'dom-session': { cwd: '/dom/project' },
+    's-other': { cwd: '/other/project' },
+  };
+  const ctx = {
+    sessions: { list: { getSnapshot: () => ({ byId }) } },
+    get: (name: string) => {
+      if (name === 'uiWorkspace') return { selection: { getSnapshot: () => ({ sessionId: 's-other' }) } };
+      if (name === 'sessions') return { list: { getSnapshot: () => ({ byId }) } };
+      return undefined;
+    },
+  };
+  const b = loadBridge({ fetch: async () => jsonResponse({}), ctx });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const convNode = { getAttribute: (name: string) => (name === 'data-conversation-session' ? 'dom-session' : null) };
+    const row = { getAttribute: (name: string) => (name === 'data-tool' ? 'read' : null) };
+    const button: any = {
+      textContent: 'src/a.ts',
+      getAttribute: () => null,
+      closest: (sel: string) => {
+        if (sel === 'a') return null;
+        if (sel === '[data-tool]') return row;
+        if (sel === '[data-conversation-session]') return convNode;
+        return button;
+      },
+    };
+    b.emitDoc('click', { target: button, preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    const files = b.parentMessages.filter((m: any) => m.kind === 'openFile');
+    assert.equal(files.length, 1);
+    assert.equal(files[0].cwd, '/dom/project', '点击所在会话的 DOM 归属优先');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
