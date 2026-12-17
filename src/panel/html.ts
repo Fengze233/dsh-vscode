@@ -161,6 +161,8 @@ iframe.frame { position: fixed; inset: 0; width: 100%; height: 100%; border: non
 /* 键盘焦点环：DSH iframe 持有键盘焦点时，沿面板边缘画一圈主题色描边，提示此时快捷键落在 DSH。
    纯视觉浮层（pointer-events:none 不挡点击；z-index 低于麦克风提示的 20）。 */
 .frame-ring { position: fixed; inset: 0; z-index: 10; pointer-events: none; opacity: 0; transition: opacity .12s ease-out;
+  /* 跟随 VS Code 面板圆角（modern UI 的 --vscode-cornerRadius-large，默认 8px），否则焦点环四角是方的 */
+  border-radius: var(--vscode-cornerRadius-large, 8px);
   box-shadow: inset 0 0 0 2px var(--vscode-focusBorder, #007fd4); }
 .frame-ring.visible { opacity: 1; }
 `;
