@@ -783,3 +783,45 @@ test('handleBridgeMessage bridgeSnapshotStateQuery：按元数据回执已存快
   ]);
 });
 
+test('bridgeOpenDiff：目标是嵌套 git 仓库目录时给出明确提示（含最近提交），不尝试当文件/diff 打开', async () => {
+  const warnings: string[] = [];
+  const opened: unknown[] = [];
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: join(WS, 'sub'), cwd: WS }, {
+    openExternal: async () => true,
+    openTextDocument: async (p) => { opened.push(p); },
+    showWarning: (m) => { warnings.push(m); },
+    openDiff: async () => { opened.push('diff'); },
+    isDirectory: async () => true,
+    describeGitRepo: async () => ({ head: '4ed4005', subject: 'chore: cleanup' }),
+  });
+  assert.deepEqual(opened, [], '不应再尝试 openTextDocument / vscode.diff 打开目录');
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('嵌套 git 仓库'), `应说明是嵌套仓库，实际：${warnings[0]}`);
+  assert.ok(warnings[0].includes('4ed4005'), `应带最近提交哈希，实际：${warnings[0]}`);
+  assert.ok(warnings[0].includes('chore: cleanup'), `应带提交说明，实际：${warnings[0]}`);
+});
+
+test('bridgeOpenDiff / bridgeOpenFile：普通目录给出目录提示，不尝试打开', async () => {
+  const warnings: string[] = [];
+  const opened: unknown[] = [];
+  const base = {
+    openExternal: async () => true,
+    openTextDocument: async (p: unknown) => { opened.push(p); },
+    showWarning: (m: string) => { warnings.push(m); },
+    isDirectory: async () => true,
+  };
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: join(WS, 'dir'), cwd: WS }, {
+    ...base,
+    openDiff: async () => { opened.push('diff'); },
+    describeGitRepo: async () => null,
+  });
+  assert.deepEqual(opened, []);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('目录'), `应提示是目录，实际：${warnings[0]}`);
+
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: join(WS, 'dir'), cwd: WS }, base);
+  assert.deepEqual(opened, []);
+  assert.equal(warnings.length, 2);
+  assert.ok(warnings[1].includes('目录'), `应提示是目录，实际：${warnings[1]}`);
+});
+

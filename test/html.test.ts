@@ -336,3 +336,15 @@ test('authRequiredPage 按 pairingSupported 门控设备配对区块（0.2.2 宿
   assert.ok(enabled.includes('id="pair-code"'), 'pairingSupported=true 应渲染配对码容器');
   assert.ok(enabled.includes('authRequestPairing'), 'pairingSupported=true 应绑定配对消息');
 });
+
+test('readyPage 为 DSH iframe 焦点环提供浮层、主题色描边与 iframeFocus 状态切换', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  assert.ok(html.includes('class="frame-ring"'), '应渲染焦点环浮层');
+  assert.ok(html.includes('.frame-ring.visible { opacity: 1; }'), '获得焦点时显示焦点环');
+  assert.ok(html.includes('pointer-events: none'), '焦点环不得拦截点击');
+  assert.ok(html.includes('--vscode-focusBorder'), '描边应使用 VS Code 主题焦点色');
+  assert.ok(html.includes('border-radius: var(--vscode-cornerRadius-large, 8px)'), '焦点环应跟随 VS Code 面板圆角');
+  assert.ok(html.includes("kind === 'iframeFocus'"), '应接收 iframe 的焦点状态上报');
+  assert.ok(html.includes('setFrameFocus(d.focused)'), '应按上报切换焦点环');
+  assert.ok(html.includes("iframeEl.onload = () => setFrameFocus(false)"), 'iframe 重载后应复位焦点环');
+});
