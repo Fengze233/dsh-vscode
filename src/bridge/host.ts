@@ -185,6 +185,10 @@ export interface BridgeMessageDeps {
   readGitOriginal?: (path: string) => Thenable<string | null>;
   /** 用 VS Code 原生 diff 打开改动（after 由 workspaceRoot/path 指向的文件提供）—— 同上 */
   openDiff?: (args: { path: string; before: string; after?: string; name: string }) => Thenable<void>;
+  /** 判断路径是否目录（生产接 workspace.fs.stat；测试可注入） */
+  isDirectory?: (path: string) => Thenable<boolean>;
+  /** 目录本身是 git 工作区根（嵌套仓库/子模块 gitlink）时返回最近提交摘要；否则 null */
+  describeGitRepo?: (path: string) => Thenable<{ head: string; subject: string } | null>;
   /** 「本轮改动」清单缓存读取（扩展宿主持久化）——v0.6.0 历史保留用；缺省则回放不了 */
   loadCachedSummary?: (key: string) => Thenable<unknown | undefined>;
   /** 「本轮改动」清单缓存写入（扩展宿主持久化）—— 同上 */
@@ -285,6 +289,31 @@ export function resolveBridgePath(raw: string, sessionCwd: string | undefined, w
   const base = sessionCwd ?? workspaceRoot;
   if (base === undefined) return { kind: 'invalid' };
   return { kind: 'abs', path: resolve(base, raw) };
+}
+
+/**
+ * 改动入口指向的是目录（典型：嵌套 git 仓库 / submodule gitlink）：DSH 只记录提交指针变化，
+ * 不能当作文本文件 diff。明确告诉用户原因与最新提交，而不是尝试打开目录（VS Code 会静默无反应）。
+ */
+async function warnDirectoryTarget(path: string, deps: BridgeMessageDeps): Promise<void> {
+  let repo: { head: string; subject: string } | null = null;
+  if (deps.describeGitRepo !== undefined) {
+    try {
+      repo = await deps.describeGitRepo(path);
+    } catch {
+      repo = null;
+    }
+  }
+  const name = basename(path);
+  if (repo !== null) {
+    const suffix = repo.subject === '' ? '' : ` ${repo.subject}`;
+    deps.showWarning(
+      `「${name}」是嵌套 git 仓库（gitlink）：DSH 只记录它的提交指针变化，不提供内部文件 diff；`
+      + `最近提交 ${repo.head}${suffix}。请在「${path}」内查看，或把 VS Code 工作区 / DSH 会话目录设为该仓库。`,
+    );
+  } else {
+    deps.showWarning(`「${name}」是目录而不是可比较的文本文件，无法在 VS Code 中作为文件 / diff 打开：${path}`);
+  }
 }
 
 /**
@@ -430,6 +459,18 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
     // 快照缺失时退回「当前磁盘 + DSH turn 快照 hunk」还原；再退回「git HEAD vs 磁盘」；
     // 最后再退回直接打开文件，绝不让点击变哑。
     const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    if (r.kind === 'abs' && deps.isDirectory !== undefined) {
+      let dir = false;
+      try {
+        dir = await deps.isDirectory(r.path);
+      } catch {
+        dir = false;
+      }
+      if (dir) {
+        await warnDirectoryTarget(r.path, deps);
+        return;
+      }
+    }
     if (msg.snapshot !== undefined && deps.findTurnSnapshot !== undefined && deps.openDiff !== undefined) {
       const ref = msg.snapshot;
       let snap: { before: string; after: string; path: string } | null = null;
@@ -534,6 +575,18 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
   }
   if (msg.type === 'bridgeOpenFile') {
     const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    if (r.kind === 'abs' && deps.isDirectory !== undefined) {
+      let dir = false;
+      try {
+        dir = await deps.isDirectory(r.path);
+      } catch {
+        dir = false;
+      }
+      if (dir) {
+        await warnDirectoryTarget(r.path, deps);
+        return;
+      }
+    }
     // 顺序很关键（issue #43）：先判原路径是否真实存在，存在就照旧打开——绝不能先按名字搜，
     // 否则会话 cwd 里的真文件会被工作区里另一个同名文件顶掉。只有确实不存在时才退化为按名查找。
     if (r.kind === 'abs' && deps.exists !== undefined && deps.findFilesByName !== undefined) {
