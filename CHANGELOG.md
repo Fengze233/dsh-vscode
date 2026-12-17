@@ -4,9 +4,11 @@
 
 - **改动卡片指向目录 / 嵌套 git 仓库时给出明确提示**：嵌套仓库在 DSH 的改动汇总里只以 gitlink（提交指针）出现（例如 `Edited dsh-vscode-src +1 -1`），内部文件改动不会进入汇总与 diff；此前点击该条目会尝试打开目录而静默无反应。现在打开改动 / 文件前先判断目标是否为目录：是目录时不再尝试 diff / 打开文件；若目录本身是 git 工作区根（嵌套仓库/子模块），提示该仓库的最近提交（短哈希 + 说明）并建议在该仓库内查看；普通目录提示无法作为文件 / diff 打开。
 
+- **键盘焦点环**：DSH 页面嵌在 VS Code webview 的 iframe 里，焦点在 iframe 内时 VS Code 的快捷键收不到按键（需要先点一下 VS Code 其他地方），以前也没有提示焦点在哪。现在桥接在 iframe 的 window focus/blur、visibilitychange、pagehide 以及握手后补报时向父页面发送 `iframeFocus` 状态，外层 webview 据此给面板边缘显示一圈主题色描边（`--vscode-focusBorder`，`pointer-events: none` 不挡点击）——焦点落在 DSH 时边缘高亮，点回 VS Code 其他地方即消失。纯视觉提示，不拦截/改动任何按键。
+
 ### 测试
 
-测试用例共 482 个；本地 Windows 验证 480 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
+测试用例共 484 个；本地 Windows 验证 482 个通过、1 个真实 dsh 集成用例因本机 PATH 无 dsh 失败（环境相关）、1 个按环境门控跳过。
 
 ## [0.5.4] - 2026-12-15
 

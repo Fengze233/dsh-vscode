@@ -627,6 +627,14 @@ window.__ModuleLoader__.load({
         // 校验消息来源，按 { kind: 'bridgeAck', ok } 解析，避免同 kind 两种形状。
         // 回执携带桥接版本：扩展侧日志据此直接确认页面里跑的是哪个版本的桥接代码
         parent.postMessage(buildSyncWorkspaceAck(true, undefined, BRIDGE_VERSION), "*");
+        // 焦点环：握手后补报一次当前焦点状态（异步，不改变 bridgeAck 的同步时序）
+        setTimeout(() => {
+          try {
+            notifyIframeFocus(currentIframeHasFocus());
+          } catch {
+            /* 忽略 */
+          }
+        }, 0);
         return;
       }
       // 下行：把引用文本插入输入框（编辑器右键「添加到对话」）。无论成败都回执，
@@ -1379,6 +1387,36 @@ window.__ModuleLoader__.load({
     };
     window.addEventListener("focus", notifyPanelFocus);
     document.addEventListener("pointerdown", notifyPanelFocus, true);
+    // —— 键盘焦点环：把「DSH iframe 是否持有键盘焦点」上报给外层 webview（纯视觉，不影响按键）——
+    // window focus/blur 只在焦点进入/离开本 iframe 文档时触发（iframe 内输入框之间切换不触发）。
+    const notifyIframeFocus = (focused) => {
+      if (bridgeToken === "") return; // 未握手（普通浏览器 / 桥接未启用）不上报
+      try {
+        parent.postMessage({ kind: "iframeFocus", focused: focused === true }, "*");
+      } catch (err) {
+        // 父页面不可达时忽略
+      }
+    };
+    const currentIframeHasFocus = () => {
+      try {
+        return typeof document.hasFocus === "function" ? document.hasFocus() === true : false;
+      } catch {
+        return false;
+      }
+    };
+    window.addEventListener("focus", () => notifyIframeFocus(true));
+    window.addEventListener("blur", () => notifyIframeFocus(false));
+    window.addEventListener("pagehide", () => notifyIframeFocus(false));
+    document.addEventListener("visibilitychange", () => {
+      let hidden = false;
+      try {
+        hidden = document.hidden === true || document.visibilityState === "hidden";
+      } catch {
+        hidden = false;
+      }
+      // 面板隐藏（切标签页/隐藏侧栏）时上报失焦；重新可见时按文档真实焦点补报
+      notifyIframeFocus(hidden ? false : currentIframeHasFocus());
+    });
     // 点击菜单外任意处／滚动／窗口失焦时收起自定义菜单
     document.addEventListener("pointerdown", (e) => {
       if (menuEl && !menuEl.contains(e.target)) hideMenu();
