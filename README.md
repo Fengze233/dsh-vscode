@@ -1,56 +1,64 @@
-![DSH for VS Code](docs/screenshots/banner.png)
-
-# DSH for VS Code
+# ![DSH for VS Code](docs/screenshots/whale.jpg)
 
 **English** · [简体中文](README.zh.md)
 
-[![VS Code Marketplace](https://img.shields.io/badge/Marketplace-DSH-4D6BFE?logo=visualstudiocode&logoColor=white)](https://marketplace.visualstudio.com/items?itemName=Fengze233.dsh-vscode-panel)
 [![Installs](https://img.shields.io/visual-studio-marketplace/i/Fengze233.dsh-vscode-panel?color=4D6BFE)](https://marketplace.visualstudio.com/items?itemName=Fengze233.dsh-vscode-panel)
 [![Stars](https://img.shields.io/github/stars/Fengze233/dsh-vscode?style=flat&color=4D6BFE)](https://github.com/Fengze233/dsh-vscode/stargazers)
-[![Latest release](https://img.shields.io/github/v/release/Fengze233/dsh-vscode?label=release&color=4D6BFE)](https://github.com/Fengze233/dsh-vscode/releases)
 [![CI](https://github.com/Fengze233/dsh-vscode/actions/workflows/ci.yml/badge.svg)](https://github.com/Fengze233/dsh-vscode/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-**Ask about a selection, follow the agent’s edits, and review the diff beside your code.**
+## From a selected function to a diff you can review
 
-Run [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) in a side panel or open separate editor tabs for independent conversations. DSH runs the agent. This community extension connects it to your workspace.
+Select a function in VS Code and ask [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) to find missing edge cases. When it writes the tests, click the change card in the conversation to review the diff in your editor.
 
-[**Install in VS Code**](https://marketplace.visualstudio.com/items?itemName=Fengze233.dsh-vscode-panel) · [Download VSIX](https://github.com/Fengze233/dsh-vscode/releases) · [Watch 59 seconds](https://www.bilibili.com/video/BV1p8bD6dE18) · [User guide](docs/guide.md)
+[**Install in VS Code**](https://marketplace.visualstudio.com/items?itemName=Fengze233.dsh-vscode-panel) · [Watch the 59-second demo](https://www.bilibili.com/video/BV1p8bD6dE18) · [Download VSIX](https://github.com/Fengze233/dsh-vscode/releases) · [User guide](docs/guide.md)
 
-![Two DSH conversations next to the editor](docs/screenshots/overview.png)
+![Two independent DSH conversations side by side in the VS Code editor](docs/screenshots/overview.png)
 
-## Your first conversation
+*Click the whale in the editor title bar to open a new conversation. Prefer more room for code? Keep DSH in a sidebar instead.*
 
-Use VS Code **1.91+** and a working `dsh` command on the machine hosting the extension. If you already use DSH Desktop on Windows, check `dsh --version` and skip the npm install.
+## First run
+
+This community extension starts or connects to DSH. DSH runs the agent and manages your model settings. You’ll need **VS Code 1.91 or later**.
+
+1. **Check for DSH.** Run `dsh --version` on the machine hosting the extension. If it’s missing, run `npm i -g @deepseek-ai/dsh@latest`. Windows users with a working DSH Desktop command can skip the npm install.
+2. **Install the extension.** Search for `Fengze233.dsh-vscode-panel` in Extensions or run the command below.
+3. **Open a project folder.** Run **DSH: Open Panel** from the Command Palette and follow the prompts to configure your model.
 
 ```sh
-npm i -g @deepseek-ai/dsh@latest
-dsh --version
 code --install-extension Fengze233.dsh-vscode-panel
 ```
 
-1. Open a folder. Run **DSH: Open Panel** from the Command Palette and complete model setup in DSH.
-2. Select a function, right-click **Add Selection to DSH**, and ask *“Which inputs should I test for this function?”*
-3. Open a file from the reply or click a change card to review the diff in VS Code.
+## Try a small change you can verify
 
-![Add a file from Explorer to the conversation](docs/screenshots/context-menu-add-to-chat.png)
+Select a date-handling function and right-click **Add Selection to DSH**. In Explorer, right-click its test file and choose **Add File to DSH Chat**.
 
-## Work where your code lives
+![Adding a file to a DSH conversation from Explorer](docs/screenshots/context-menu-add-to-chat.png)
 
-| Task | In VS Code |
+> Check the existing tests for leap days, year boundaries, and invalid dates. Add only the missing tests. Leave the implementation alone for now. Run the relevant tests and tell me which results differ from expectations.
+
+Click a filename in the reply to open it. Click a change card to inspect the tests DSH added in that turn. If you edit the file again, you can still review the earlier diff while its snapshot is retained.
+
+### Everyday shortcuts
+
+| When you see this | What to do |
 | --- | --- |
-| Keep two investigations separate | Click the whale in the editor title bar to open another conversation. |
-| Revisit an earlier edit | Open a saved turn diff even after later changes to the file, while the snapshot is retained. |
-| Use an existing server | Run **DSH: Connect to External Instance**. Keep launch URLs private. |
-| Code remotely | Run DSH in WSL, SSH or a container. See the [setup and troubleshooting guide](docs/guide.md). |
+| A blue outline around the panel | DSH has keyboard focus. The outline follows your theme. Click the code editor to move focus back. |
+| DSH is already running | Run **DSH: Connect to External Instance**. Launch URLs can contain credentials, so keep them private. |
+| Your project is in WSL, SSH, or a container | Check `dsh --version` on the extension host. For SSH and containers, enable `dsh.remote.enabled` and reload the window. |
+| The panel won’t open | Run **DSH: Show Logs** and check the launch command and port against the [troubleshooting guide](docs/guide.md#-troubleshooting). |
 
-**V0.5.5** fixes forwarded-port 403 errors and paths in older conversations. A focus ring shows when DSH has the keyboard. Directory links now explain where to inspect changes. [Full changelog](CHANGELOG.md)
+[Commands](docs/guide.md#-commands) · [Settings](docs/guide.md#-settings) · [Architecture](docs/guide.md#-how-it-works) · [Changelog](CHANGELOG.md)
 
-## Build with us
+## Bring your workflow to the project
 
-A useful first PR can be a clearer error message, a regression test, or a fix to either guide. [Browse open issues](https://github.com/Fengze233/dsh-vscode/issues) and branch from **Next**. [Contributor guide](CONTRIBUTING.md) · [Development and release checks](docs/development.md) · [Security](SECURITY.md)
+Recent contributors fixed a 403 after port forwarding changed in [#66](https://github.com/Fengze233/dsh-vscode/pull/66), opened files in the right project when revisiting a conversation in [#67](https://github.com/Fengze233/dsh-vscode/pull/67), and added a keyboard focus indicator in [#68](https://github.com/Fengze233/dsh-vscode/pull/68).
 
-If this saves you a trip back to the browser, [star the project](https://github.com/Fengze233/dsh-vscode) or share a workflow we should support.
+- **Found a bug?** [Share a reproducible example](https://github.com/Fengze233/dsh-vscode/issues/new/choose) with your OS, VS Code and DSH versions, and redacted logs.
+- **First PR?** Branch from `Next`. A regression test, a clearer error message, or a translation fix makes a good first contribution. Read the [contributor guide](CONTRIBUTING.md).
+- **Using it every day?** Star the project on [GitHub](https://github.com/Fengze233/dsh-vscode) or share your experience on the [Marketplace](https://marketplace.visualstudio.com/items?itemName=Fengze233.dsh-vscode-panel).
+
+[Open issues](https://github.com/Fengze233/dsh-vscode/issues) · [Development and testing](docs/development.md) · [Report a security concern privately](SECURITY.md)
 
 ## 🙏 Contributors & acknowledgements
 
@@ -100,7 +108,3 @@ Many improvements here came from the community (IDs link to the corresponding is
 ## 📄 License
 
 [MIT](./LICENSE) © 2026 Fengze233
-
----
-
-**Try it now:** install from the [Marketplace](https://marketplace.visualstudio.com/items?itemName=Fengze233.dsh-vscode-panel), or grab the [VSIX](https://github.com/Fengze233/dsh-vscode/releases). If DSH becomes part of your daily loop, a Marketplace rating is what helps other developers find this extension; a GitHub star helps contributors find the repo.
