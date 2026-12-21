@@ -458,3 +458,21 @@ test('跨端口 TCP 转发：HTTP 和 WebSocket 只接受当前映射', async ()
     closeUp(up);
   }
 });
+
+test('面板关闭后代理释放上游事件流', { timeout: 5000 }, async () => {
+  let finish!: () => void;
+  const closed = new Promise<void>(resolve => { finish = resolve; });
+  const up = await serveUpstream((_, res) => {
+    res.once('close', finish);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ready\n\n');
+  });
+  const { proxy, base } = await startProxy(() => ({ url: `http://127.0.0.1:${up.port}/` }));
+  try {
+    http.get(base, res => res.once('data', () => res.destroy()));
+    await closed;
+  } finally {
+    await proxy.stop();
+    closeUp(up);
+  }
+});

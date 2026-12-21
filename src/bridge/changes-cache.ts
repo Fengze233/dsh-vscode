@@ -73,7 +73,10 @@ export class ChangesSummaryCache {
   async put(key: string, payload: unknown): Promise<void> {
     if (typeof key !== 'string' || key === '' || payload === null || typeof payload !== 'object') return;
     const store = this.read();
-    store[key] = { cachedAt: this.now(), payload };
+    const entry = { cachedAt: this.now(), payload };
+    // 超大条目直接跳过，保留其他历史会话的缓存。
+    if (Buffer.byteLength(JSON.stringify({ [key]: entry })) > MAX_BYTES) return;
+    store[key] = entry;
     this.prune(store);
     await this.write(store);
   }
@@ -111,7 +114,7 @@ export class ChangesSummaryCache {
       if (victim === undefined) break;
       delete store[victim];
     }
-    while (Object.keys(store).length > 1 && JSON.stringify(store).length > MAX_BYTES) {
+    while (Object.keys(store).length > 0 && Buffer.byteLength(JSON.stringify(store)) > MAX_BYTES) {
       const victim = oldestFirst()[0];
       if (victim === undefined) break;
       delete store[victim];

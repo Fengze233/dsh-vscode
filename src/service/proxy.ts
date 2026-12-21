@@ -206,6 +206,8 @@ export function createDshProxy(deps: DshProxyDeps): DshProxy {
     if (retry) upReq.end();
     else req.pipe(upReq);
     req.on('error', () => upReq.destroy());
+    // 面板关闭后停止上游长连接，避免 SSE 继续占用服务端资源。
+    res.once('close', () => { if (!res.writableFinished) upReq.destroy(); });
   };
 
   const handleUpgrade = (req: http.IncomingMessage, clientSocket: Socket, head: Buffer): void => {

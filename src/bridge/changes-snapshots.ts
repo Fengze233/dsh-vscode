@@ -137,7 +137,7 @@ export class ChangesSnapshotStore {
     if (isObject(parsed) && isObject(parsed.turns)) {
       for (const [key, value] of Object.entries(parsed.turns)) {
         const record = normalizeRecord(value);
-        if (record !== null) index.turns[key] = record;
+        if (record !== null && key === this.key(record.sessionId, record.seq)) index.turns[key] = record;
       }
     }
     this.indexCache = index;
@@ -257,14 +257,14 @@ export class ChangesSnapshotStore {
       /* 还没写过这个内容 */
     }
     const tmp = target + '.' + Math.random().toString(36).slice(2) + '.tmp';
-    await fs.writeFile(tmp, text, 'utf8');
+    await fs.writeFile(tmp, text, { mode: 0o600, flag: 'wx' });
     try {
       await fs.rename(tmp, target);
     } catch {
       // 并发写入同内容：别的写入已经落盘，tmp 清理掉即可
       await fs.rm(tmp, { force: true }).catch(() => {});
       await fs.access(target).catch(async () => {
-        await fs.writeFile(target, text, 'utf8');
+        await fs.writeFile(target, text, { mode: 0o600, flag: 'wx' });
       });
     }
   }
@@ -419,6 +419,8 @@ function normalizeRecord(value: unknown): TurnRecord | null {
     if (typeof entry.path !== 'string' || entry.path === '') continue;
     if (typeof entry.absolutePath !== 'string' || entry.absolutePath === '') continue;
     if (typeof entry.beforeHash !== 'string' || typeof entry.afterHash !== 'string') continue;
+    // 索引中的内容地址必须是固定格式的文件名。
+    if (!/^[a-f0-9]{40}$/.test(entry.beforeHash) || !/^[a-f0-9]{40}$/.test(entry.afterHash)) continue;
     files.push({
       index: entry.index as number,
       path: entry.path,

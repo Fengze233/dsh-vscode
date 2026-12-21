@@ -811,3 +811,16 @@ test('installBridge 在 patch 为默认空数组模板时也只写一条条目�
   assert.equal(after.split(BRIDGE_BEGIN_MARK).length - 1, 1);
   assert.ok(after.includes('# 注释头'), '头部注释保留（卸载时才能字节级还原）');
 });
+
+test('安装与卸载均跳过链接指向的配置文件，安装不写入链接目录', () => {
+  const patch = join(WEB_PROFILE, 'cordis.patch.yml');
+  for (const link of [WEB_PROFILE, patch, join(WEB_PROFILE, 'node_modules'), bridgeTargetDirs(WEB_PROFILE)[0]]) {
+    const fs = makeMemFs({ [patch]: '[]\n' });
+    fs.mkdir(WEB_PROFILE);
+    fs.isSymlink = p => p === link;
+    const opts = { dshHome: DSH_HOME, bridgeSourceDir: EXT_SRC, fs };
+    assert.equal(installBridge(opts).status, 'degraded');
+    uninstallBridge(opts);
+    assert.equal(fs.readFile(patch), '[]\n');
+  }
+});
