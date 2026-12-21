@@ -12,7 +12,7 @@ The extension host owns service lifecycle and authentication. A loopback relay f
 
 ## Local checks · 本地检查
 
-Use Node.js 22. Run these commands at the repository root. 先安装依赖，再依次验证。测试会清空 out，调试前重新编译。
+Use Node.js 22 and Python 3 (python3 for VSIX checks). Run these commands at the repository root. 先安装依赖，再依次验证。测试会清空 out，调试前重新编译。
 
 ```sh
 npm ci

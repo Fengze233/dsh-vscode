@@ -434,7 +434,9 @@
     "watch": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/build.mjs --test && node scripts/test.mjs",
-    "package": "npm run compile && vsce package -o dsh-vscode.vsix",
+    "package": "npm run compile && vsce package --no-dependencies -o dsh-vscode.vsix",
+    "check:docs": "node scripts/check-docs.mjs",
+    "check:vsix": "python3 scripts/check-vsix.py",
     "verify:build": "node scripts/verify-testbuild.mjs"
   },
   "devDependencies": {
