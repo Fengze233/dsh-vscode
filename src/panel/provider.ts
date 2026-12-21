@@ -480,7 +480,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       },
       // 图片缓存：以 base64 写入（node:fs/promises 支持 base64 编码字符串）；删除用 unlink
       writeFile: async (p, b64) => {
-        await nodeFs.writeFile(p, Buffer.from(b64, 'base64'));
+        await nodeFs.writeFile(p, Buffer.from(b64, 'base64'), { flag: 'wx', mode: 0o600 });
       },
       rmFile: async (p) => {
         await nodeFs.unlink(p);
