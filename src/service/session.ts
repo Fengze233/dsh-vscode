@@ -27,7 +27,7 @@ export interface StoredSession {
   issuedAt: number;
 }
 
-/** 会话存储抽象（生产接 VS Code globalState；测试用内存 Map） */
+/** 会话存储抽象（生产接 VS Code SecretStorage；测试用内存 Map） */
 export interface SessionStore {
   get(key: string): StoredSession | undefined;
   set(key: string, value: StoredSession): void;
@@ -51,7 +51,7 @@ export type ExchangeResult =
   | { status: 'rejected'; authority: string; reason: string }; // token 失效/服务拒绝（需新启动网址）
 
 /** 会话记录在 store 里的键名前缀 */
-const SESSION_KEY_PREFIX = 'auth-session:';
+export const SESSION_KEY_PREFIX = 'auth-session:';
 
 /** dsh 鉴权 cookie 名前缀（dsh-client-connection: COOKIE_PREFIX = "dsh-auth-"） */
 const DSH_COOKIE_PREFIX = 'dsh-auth-';

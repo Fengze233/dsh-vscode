@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     // —— 握手状态 ——
     let bridgeToken = ""; // 父页面下发的握手 token；未握手前为空，不激活任何拦截
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "0.5.4";
+    const BRIDGE_VERSION = "0.5.5";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -467,14 +467,19 @@ window.__ModuleLoader__.load({
     // 相对路径才能按会话目录解析（issue #32）；取不到时退回工作区根兜底。
     // 取 cwd 只为「相对路径按会话目录解析」：DSH 页面结构变化时不能让整个点击变哑，
     // 因此取值包一层 try/catch，失败就按旧行为（不带 cwd）转发。
-    function postPathMessage(filePath, build) {
+    function postPathMessage(filePath, build, sessionId) {
       let sessionCwd;
       let cwdMiss;
+      // 优先用点击位置所在会话（ConversationContent 的 data-conversation-session，或调用方传入）；
+      // 其次才从 DSH 的当前选中会话取；lastSeenSessionId 只由 prompt / summary 更新，切历史会话时可能为空/旧会话。
+      const activeSessionId = typeof sessionId === "string" && sessionId !== ""
+        ? sessionId
+        : resolveCurrentSessionId(dshCtx, lastSeenSessionId);
       try {
-        sessionCwd = resolveSessionCwd(dshCtx, lastSeenSessionId);
+        sessionCwd = resolveSessionCwd(dshCtx, activeSessionId);
         // 取不到时记录「卡在哪一步」：扩展侧的提示会把它一并显示出来，
         // 用户无需开 DevTools 就能反馈（no-ctx = cordis 未注入上下文）。
-        if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, lastSeenSessionId);
+        if (sessionCwd === undefined) cwdMiss = cwdMissReason(dshCtx, activeSessionId);
       } catch (err) {
         cwdMiss = 'resolver-threw';
         console.log("[dsh-vscode-bridge] resolveSessionCwd failed; open without cwd", err);
@@ -485,17 +490,39 @@ window.__ModuleLoader__.load({
       parent.postMessage(build(filePath, sessionCwd, cwdMiss), "*");
     }
 
-    function postOpenFile(filePath) {
-      postPathMessage(filePath, buildOpenFileMessage);
+    function postOpenFile(filePath, sessionId) {
+      postPathMessage(filePath, buildOpenFileMessage, sessionId);
     }
 
-    function postOpenDiff(filePath) {
-      postPathMessage(filePath, buildOpenDiffMessage);
+    function postOpenDiff(filePath, sessionId) {
+      postPathMessage(filePath, buildOpenDiffMessage, sessionId);
     }
 
     /** 带上 DSH 的 turn 快照比较（{before, after, hunks, coarse}）与轮次坐标一起转发 */
-    function postOpenDiffWith(filePath, diff, snapshot) {
-      postPathMessage(filePath, (path, cwd, missReason) => buildOpenDiffMessage(path, cwd, missReason, diff, snapshot));
+    function postOpenDiffWith(filePath, diff, snapshot, sessionId) {
+      postPathMessage(filePath, (path, cwd, missReason) => buildOpenDiffMessage(path, cwd, missReason, diff, snapshot), sessionId);
+    }
+
+    /**
+     * 点击目标所在会话的 id（DSH ConversationContent 容器上的 data-conversation-session）。
+     * 切到另一个文件夹的历史会话时，桥接的 lastSeenSessionId / uiWorkspace.selection 可能还没跟上，
+     * DOM 上的会话归属是最直接的依据；取不到返回 undefined（调用方继续退回其他来源）。
+     */
+    function readConversationSession(target) {
+      try {
+        if (typeof target.closest !== "function") return undefined;
+        const node = target.closest("[data-conversation-session]");
+        if (node === null || node === undefined || typeof node.getAttribute !== "function") return undefined;
+        const raw = node.getAttribute("data-conversation-session");
+        return typeof raw === "string" && raw !== "" ? raw : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
+    /** 点击目标的会话 id：优先 DOM 上的会话归属，其次当前选中会话，最后 lastSeenSessionId */
+    function clickSessionId(target) {
+      return readConversationSession(target) || resolveCurrentSessionId(dshCtx, lastSeenSessionId) || "";
     }
 
     /** 点击目标所在的会话轮次（DSH ChatNodeSeat 上的 data-chat-turn，或 turn tail 的 data-turn-tail）；取不到返回 undefined */
@@ -560,8 +587,9 @@ window.__ModuleLoader__.load({
             const toolName = toolRow !== null && toolRow !== undefined && typeof toolRow.getAttribute === "function"
               ? toolRow.getAttribute("data-tool")
               : "";
-            if (isFileMutationTool(toolName)) void openChangedEntry(path, readChatTurn(target));
-            else postOpenFile(path);
+            const messageSessionId = clickSessionId(target);
+            if (isFileMutationTool(toolName)) void openChangedEntry(path, readChatTurn(target), messageSessionId);
+            else postOpenFile(path, messageSessionId);
             return;
           }
         }
@@ -575,7 +603,8 @@ window.__ModuleLoader__.load({
           if (changedPath !== null && changedPath !== "") {
             e.preventDefault();
             e.stopPropagation();
-            void openChangedEntry(changedPath, readChatTurn(target));
+            const messageSessionId = clickSessionId(target);
+            void openChangedEntry(changedPath, readChatTurn(target), messageSessionId);
             return;
           }
         }
@@ -610,6 +639,7 @@ window.__ModuleLoader__.load({
 
     // —— 接收父页面消息：握手 + 剪贴板回执 ——
     function onParentMessage(e) {
+      if (e.source !== parent || parent === window) return;
       const d = e.data;
       if (!d || typeof d !== "object") return;
       // 握手：父页面下发 { kind: 'bridgeHello', token }，校验非空后回执 bridgeAck
@@ -627,6 +657,14 @@ window.__ModuleLoader__.load({
         // 校验消息来源，按 { kind: 'bridgeAck', ok } 解析，避免同 kind 两种形状。
         // 回执携带桥接版本：扩展侧日志据此直接确认页面里跑的是哪个版本的桥接代码
         parent.postMessage(buildSyncWorkspaceAck(true, undefined, BRIDGE_VERSION), "*");
+        // 焦点环：握手后补报一次当前焦点状态（异步，不改变 bridgeAck 的同步时序）
+        setTimeout(() => {
+          try {
+            notifyIframeFocus(currentIframeHasFocus());
+          } catch {
+            /* 忽略 */
+          }
+        }, 0);
         return;
       }
       // 下行：把引用文本插入输入框（编辑器右键「添加到对话」）。无论成败都回执，
@@ -806,8 +844,12 @@ window.__ModuleLoader__.load({
     // 经桥接把一张图片落盘到扩展宿主侧（工作区根），成功返回绝对路径，失败/超时返回 null
     function saveImageViaBridge(b64, name, requestId) {
       return new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(null), 5000);
+        const timer = setTimeout(() => {
+          window.removeEventListener("message", onAck);
+          resolve(null);
+        }, 5000);
         function onAck(e) {
+          if (e.source !== parent) return;
           const parsed = parseSaveImageAck(e.data, requestId);
           if (!parsed) return;
           clearTimeout(timer);
@@ -1041,8 +1083,10 @@ window.__ModuleLoader__.load({
     }
 
     /** 按点击路径 + 点击所在轮次定位文件坐标；没有精确轮次时退回「含该路径的最近一轮」 */
-    async function locateTurnEntry(filePath, turn) {
-      const sessionId = lastSeenSessionId;
+    async function locateTurnEntry(filePath, turn, clickedSessionId) {
+      const sessionId = typeof clickedSessionId === "string" && clickedSessionId !== ""
+        ? clickedSessionId
+        : resolveCurrentSessionId(dshCtx, lastSeenSessionId);
       if (sessionId === "") return null;
       const records = recentSummaries.get(sessionId);
       if (records === undefined || records.length === 0) return null;
@@ -1084,18 +1128,18 @@ window.__ModuleLoader__.load({
      * 若扩展已确认这轮该文件有持久化全文快照 → 直接带坐标转发（快路径，不请求 Host）；
      * 否则才取 Host 的 diff 作为回退（之后仍会尝试全文快照，再退回 git 基线）。
      */
-    async function openChangedEntry(filePath, turn) {
-      const ref = await locateTurnEntry(filePath, turn);
+    async function openChangedEntry(filePath, turn, clickedSessionId) {
+      const ref = await locateTurnEntry(filePath, turn, clickedSessionId);
       if (ref === null) {
-        postOpenDiff(filePath);
+        postOpenDiff(filePath, clickedSessionId);
         return;
       }
       if (isSnapshotKnown(ref)) {
-        postOpenDiffWith(filePath, undefined, ref);
+        postOpenDiffWith(filePath, undefined, ref, clickedSessionId);
         return;
       }
       const diff = await fetchChangesDiff(ref.sessionId, ref.seq, ref.index);
-      postOpenDiffWith(filePath, diff, ref);
+      postOpenDiffWith(filePath, diff, ref, clickedSessionId);
     }
 
     /** 向扩展宿主取缓存；超时/无缓存解析为 null（不阻塞页面原有的 404 路径） */
@@ -1379,6 +1423,36 @@ window.__ModuleLoader__.load({
     };
     window.addEventListener("focus", notifyPanelFocus);
     document.addEventListener("pointerdown", notifyPanelFocus, true);
+    // —— 键盘焦点环：把「DSH iframe 是否持有键盘焦点」上报给外层 webview（纯视觉，不影响按键）——
+    // window focus/blur 只在焦点进入/离开本 iframe 文档时触发（iframe 内输入框之间切换不触发）。
+    const notifyIframeFocus = (focused) => {
+      if (bridgeToken === "") return; // 未握手（普通浏览器 / 桥接未启用）不上报
+      try {
+        parent.postMessage({ kind: "iframeFocus", focused: focused === true }, "*");
+      } catch (err) {
+        // 父页面不可达时忽略
+      }
+    };
+    const currentIframeHasFocus = () => {
+      try {
+        return typeof document.hasFocus === "function" ? document.hasFocus() === true : false;
+      } catch {
+        return false;
+      }
+    };
+    window.addEventListener("focus", () => notifyIframeFocus(true));
+    window.addEventListener("blur", () => notifyIframeFocus(false));
+    window.addEventListener("pagehide", () => notifyIframeFocus(false));
+    document.addEventListener("visibilitychange", () => {
+      let hidden = false;
+      try {
+        hidden = document.hidden === true || document.visibilityState === "hidden";
+      } catch {
+        hidden = false;
+      }
+      // 面板隐藏（切标签页/隐藏侧栏）时上报失焦；重新可见时按文档真实焦点补报
+      notifyIframeFocus(hidden ? false : currentIframeHasFocus());
+    });
     // 点击菜单外任意处／滚动／窗口失焦时收起自定义菜单
     document.addEventListener("pointerdown", (e) => {
       if (menuEl && !menuEl.contains(e.target)) hideMenu();

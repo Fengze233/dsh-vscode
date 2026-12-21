@@ -35,3 +35,12 @@ dsh-imgcache-*
 
 # 嵌套 worktree 元数据（.agents/worktrees 等）：不随扩展打包
 .agents/**
+
+CONTRIBUTING.zh.md
+SECURITY.md
+CODE_OF_CONDUCT.md
+.env*
+**/*.pem
+**/*.key
+**/*.p12
+**/credentials.y*ml

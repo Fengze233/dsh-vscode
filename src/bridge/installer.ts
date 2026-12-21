@@ -10,6 +10,7 @@
 //    目标行不存在时只会告警并跳过，不会真正新增条目。
 // 3. 卸载时按 begin/end 标记精确删除条目段；若删除后仅剩空白，还原为 `[]`。
 import { join, dirname, win32 } from 'node:path';
+import { PROFILE_NAME_PATTERN } from './profile-name';
 import * as nodeFs from 'node:fs';
 
 /** 桥接条目在 cordis.patch.yml 中的包裹标记（卸载时按标记精确删除） */
@@ -64,6 +65,8 @@ export interface BridgeInstallOptions {
  */
 export function detectProfileDir(dshHome: string, fs: InstallerFs, profile = 'web'): string | null {
   const dir = join(dshHome, 'profiles', profile);
+  if (!PROFILE_NAME_PATTERN.test(profile) || fs.isSymlink?.(dirname(dir)) ||
+      fs.isSymlink?.(dir) || fs.isSymlink?.(join(dir, 'cordis.patch.yml'))) return null;
   return fs.exists(dir) ? dir : null;
 }
 
@@ -205,6 +208,10 @@ export function installBridge(opts: BridgeInstallOptions): BridgeInstallResult {
   // 写入前的白名单校验（issue #20）：按**父目录**判定——父目录里已有非本扩展产物就跳过该目标。
   // 典型受害目录是 DSH Desktop 的私有命令目录（只允许它自己的 dsh.cmd）：哪怕目标子目录
   // 还不存在，只要往那里新建 `dsh-vscode-bridge/`，桌面下次启动就会硬失败。
+  // 安装与卸载必须遵循同一条链接边界。
+  if (allTargets.some(dir => opts.fs.isSymlink?.(dirname(dir)) || opts.fs.isSymlink?.(dir))) {
+    return { status: 'degraded', reason: 'bridge target is a symbolic link' };
+  }
   const targets = allTargets.filter((t) => !shouldSkipForeignTarget(dirname(t), opts.fs));
   // primary 路径保持兼容语义（BridgeInstallResult.bridgeDir）
   const bridgeDir = targets[0] ?? allTargets[0];
@@ -352,6 +359,7 @@ export function uninstallBridge(opts: BridgeInstallOptions): void {
   // 全部目标目录删除均为尽力而为：权限锁死等场景下 rmDir 可能抛错，
   // 卸载的核心是回滚 patch 条目（保证 DSH 可干净启动），目录删除失败不应中断卸载。
   for (const dir of removableTargets) {
+    if (opts.fs.isSymlink?.(dirname(dir)) || opts.fs.isSymlink?.(dir)) continue;
     if (opts.fs.exists(dir)) {
       try {
         opts.fs.rmDir(dir);

@@ -5,7 +5,10 @@
 // （v0.4.2 撤回 PR #11 后仍需 env/window/commands/Uri，因为 provider 会读它们）。
 import type { ConfigurationChangeEvent, WebviewViewProvider } from 'vscode';
 
+export const ViewColumn = { Beside: -2 };
+export const FileType = { File: 1, Directory: 2 };
 export const workspace = {
+  isTrusted: true,
   getConfiguration: () => ({
     get: () => undefined,
   }),

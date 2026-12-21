@@ -237,3 +237,22 @@ test('indices：按轮次返回已存快照的文件下标（排序），过期/
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('损坏索引：忽略非法内容地址和会话坐标不匹配的记录', async () => {
+  const root = await makeRoot();
+  try {
+    const store = new ChangesSnapshotStore(root);
+    await store.saveTurn({ sessionId: 's', seq: 1, files: [file(0, 'a', 'a', 'b')] });
+    const path = join(root, 'index.json');
+    const index = JSON.parse(await readFile(path, 'utf8'));
+    const record = index.turns['s:1'];
+    index.turns['other:2'] = structuredClone(record);
+    record.files[0].afterHash = 'bad-address';
+    await writeFile(path, JSON.stringify(index));
+    const next = new ChangesSnapshotStore(root);
+    assert.equal(await next.hasTurn('s', 1), false);
+    assert.equal(await next.hasTurn('other', 2), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

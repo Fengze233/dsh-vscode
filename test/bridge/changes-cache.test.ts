@@ -97,3 +97,12 @@ test('ChangesSummaryCache：存储损坏/写入失败都不抛异常', async () 
   await throwing.put('s1:7', { turn: 1 }); // 不应抛出
   assert.equal(throwing.get('s1:7'), undefined);
 });
+
+test('超大中文清单按 UTF-8 字节拒绝，保留较小的历史清单', async () => {
+  const { memento } = memoryMemento();
+  const cache = new ChangesSummaryCache(memento);
+  await cache.put('old', { ok: true });
+  await cache.put('large', { text: '鲸'.repeat(200000) });
+  assert.equal(cache.get('large'), undefined);
+  assert.deepEqual(cache.get('old'), { ok: true });
+});

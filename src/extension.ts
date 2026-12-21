@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { readFileSync } from 'node:fs';
+import { createSecretStore } from './service/secretStore';
 import { initI18n, t } from './i18n';
 import { readConfig, buildChildEnv, type DshConfig } from './config';
 import { probeServiceDetail } from './service/detect';
@@ -26,8 +27,6 @@ import {
   getValidSession,
   createSessionRecovery,
   parseLaunchTarget,
-  type SessionStore,
-  type StoredSession,
   createPairingTicket,
   requestPairing,
   pollPairingStatus,
@@ -410,13 +409,7 @@ export function activate(context: vscode.ExtensionContext): void {
   let launchGraceUsed = false;
   const panels: DshPanelProvider[] = [];
 
-  /** 会话存储适配：VS Code globalState（按 authority 分条，支持多 DSH 实例）。
-   * 写入为 fire-and-forget，但必须兜底 rejection——Memento 写入失败不应变成未处理拒绝。 */
-  const sessionStore: SessionStore = {
-    get: (key) => context.globalState.get<StoredSession>(key),
-    set: (key, value) => void context.globalState.update(key, value).then(undefined, () => {}),
-    delete: (key) => void context.globalState.update(key, undefined).then(undefined, () => {}),
-  };
+  const sessionStore = createSecretStore(context.secrets, context.globalState);
 
   /** 当前服务 authority（host:port；会话 cookie 与代理 Host 重写都以它为准） */
   function serviceAuthority(): string {
@@ -494,6 +487,8 @@ export function activate(context: vscode.ExtensionContext): void {
     authBusy = true;
     const authority = serviceAuthority();
     try {
+      await sessionStore.load(authority);
+      if (manager?.getSnapshot().state !== 'ready' || serviceAuthority() !== authority) return;
       if (getValidSession(authority, { fetchImpl: fetch, store: sessionStore }) !== undefined) {
         authSessionState = 'ok';
         ensureProxyStarted();
@@ -540,7 +535,7 @@ export function activate(context: vscode.ExtensionContext): void {
           // 先保持 pending，宽限 2.5s 后重判——期间 URL 到达则自动兑换，仍未到才是外部启动
           launchGraceUsed = true;
           appendLog(t('log.authWaitingLaunchUrl'));
-          setTimeout(() => void runAuthOnce(), 2500);
+          retryTimer = setTimeout(() => void runAuthOnce(), 2500);
           refreshPanels();
           return;
         }
@@ -881,9 +876,26 @@ export function activate(context: vscode.ExtensionContext): void {
   // 图片降级 getter：dsh.image.fallback 驱动桥接客户端「非视觉模型自动降级」行为
   const imageFallbackGetter = (): boolean => readConfig().config.imageFallback;
   // URL 解析器：远程窗口经 vscode.env.asExternalUri 建立端口隧道，返回本地可达 URL；本地原样返回
-  const resolveExternalUrl = createUrlResolver({
+  const resolveUrl = createUrlResolver({
     asExternalUri: async (uri) => await vscode.env.asExternalUri(vscode.Uri.parse(uri.toString())),
   });
+
+  // 多个面板同时刷新时共享本轮解析，避免旧结果覆盖新映射。
+  let pendingPanel: { proxy: DshProxy; url: Promise<string> } | undefined;
+  const resolveExternalUrl = async (url: string): Promise<string> => {
+    const proxy = authProxy;
+    if (!proxy || url !== proxy.baseUrl) return resolveUrl(url);
+    if (pendingPanel?.proxy === proxy) return pendingPanel.url;
+    const pending = resolveUrl(url);
+    pendingPanel = { proxy, url: pending };
+    try {
+      const resolved = await pending;
+      if (proxy === authProxy) proxy.setPanelUrl(resolved);
+      return resolved;
+    } finally {
+      if (pendingPanel?.url === pending) pendingPanel = undefined;
+    }
+  };
 
   // 左右两侧各一个 provider 实例，共享同一 manager（服务状态一致）
   panelPrimary = new DshPanelProvider(
@@ -1338,7 +1350,7 @@ export async function deactivate(): Promise<void> {
     // 清理失败不影响停用流程
   }
   // 停用本地代办代理（无条件：覆盖 start() 仍在进行中的停用窗口；会话 cookie 保留在
-  // globalState，下次激活继续有效）
+  // SecretStorage，下次激活继续有效）
   if (authProxy !== null) {
     const proxy = authProxy;
     authProxy = null;

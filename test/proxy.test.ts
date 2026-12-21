@@ -5,7 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { createDshProxy, type ProxyTarget } from '../src/service/proxy';
+import { createDshProxy, isPanelRequest, type ProxyTarget } from '../src/service/proxy';
 
 /** 启动假上游（模拟 DSH：记录请求头、按路径回响应；upgrade 连接登记以便清理） */
 type SeenHeaders = { host?: string; cookie?: string; origin?: string; secFetchSite?: string; referer?: string };
@@ -394,6 +394,83 @@ test('WebSocket 升级 Host 非法 → 403，且不触达上游', async () => {
     });
     assert.ok(text.startsWith('HTTP/1.1 403'), `应返回 403，实际：${text.slice(0, 40)}`);
     assert.equal(upgraded, 0, '非法 Host 的升级不得转发到上游');
+  } finally {
+    await proxy.stop();
+    closeUp(up);
+  }
+});
+
+test('远程转发仅接受 VS Code 映射的回环地址和匹配的 Origin', () => {
+  const mapped = 'http://localhost:45678/';
+  const check = (host: string, origin?: string, url = mapped) =>
+    isPanelRequest({ headers: { host, origin } }, 34141, url);
+  assert.equal(isPanelRequest({ headers: { host: 'localhost:45678' } }, 34141), false);
+  assert.equal(check('localhost:45678'), true);
+  assert.equal(check('localhost:45678', 'http://localhost:45678'), true);
+  assert.equal(check('127.0.0.1:34141', 'http://127.0.0.1:34141'), true);
+  assert.equal(check('localhost:45679'), false);
+  assert.equal(check('localhost:45678', 'http://127.0.0.1:34141'), false);
+  assert.equal(check('localhost:45678', 'https://evil.example'), false);
+  assert.equal(check('evil.example:45678', undefined, 'http://evil.example:45678/'), false);
+  assert.equal(check('localhost:45678', undefined, 'https://localhost:45678/'), false);
+  assert.equal(check('localhost:45678', undefined, 'invalid'), false);
+});
+
+test('跨端口 TCP 转发：HTTP 和 WebSocket 只接受当前映射', async () => {
+  const up = await serveUpstream((_, res) => res.end('ok'), (_, socket) => {
+    socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+  });
+  const { proxy } = await startProxy(() => ({ url: `http://127.0.0.1:${up.port}/` }));
+  const tunnel = net.createServer((client) => {
+    const target = net.connect(proxy.port, '127.0.0.1');
+    client.on('error', () => target.destroy()).on('close', () => target.destroy());
+    target.on('error', () => client.destroy()).on('close', () => client.destroy());
+    client.pipe(target).pipe(client);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      tunnel.once('error', reject).listen(0, '127.0.0.1', resolve);
+    });
+    const origin = `http://127.0.0.1:${(tunnel.address() as AddressInfo).port}`;
+    const request = (upgrade: boolean) => new Promise<number | undefined>((resolve, reject) => {
+      const headers = upgrade ? { Origin: origin, Connection: 'Upgrade', Upgrade: 'websocket' } : { Origin: origin };
+      const req = http.get(origin, { agent: false, headers }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('upgrade', (res, socket) => {
+        socket.destroy();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject).setTimeout(5000, () => req.destroy(new Error('转发超时')));
+    });
+    assert.equal(await request(false), 403);
+    proxy.setPanelUrl(origin + '/');
+    assert.equal(await request(false), 200);
+    assert.equal(await request(true), 101);
+    proxy.setPanelUrl(proxy.baseUrl);
+    assert.equal(await request(true), 403);
+    assert.equal(up.seen.length, 1);
+    assert.equal(up.upgradeSockets.length, 1);
+  } finally {
+    tunnel.close();
+    await proxy.stop();
+    closeUp(up);
+  }
+});
+
+test('面板关闭后代理释放上游事件流', { timeout: 5000 }, async () => {
+  let finish!: () => void;
+  const closed = new Promise<void>(resolve => { finish = resolve; });
+  const up = await serveUpstream((_, res) => {
+    res.once('close', finish);
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ready\n\n');
+  });
+  const { proxy, base } = await startProxy(() => ({ url: `http://127.0.0.1:${up.port}/` }));
+  try {
+    http.get(base, res => res.once('data', () => res.destroy()));
+    await closed;
   } finally {
     await proxy.stop();
     closeUp(up);

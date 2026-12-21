@@ -19,16 +19,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      # 安装最新 dsh：真实服务启动 + 鉴权会话的测试依赖它
-      - run: npm install -g @deepseek-ai/dsh
+      # 固定已验证的 dsh 版本：真实服务启动 + 鉴权会话的测试依赖它
+      - run: npm install -g @deepseek-ai/dsh@0.3.0-rc.4
+      - run: dsh --version
       - name: Run full suite against real dsh web
         # 测试用工作区内的干净 HOME/DSH_HOME，避免依赖 runner 的用户目录权限
         run: |
-          mkdir -p .dsh-e2e-home
-          HOME="$PWD/.dsh-e2e-home" DSH_HOME="$PWD/.dsh-e2e-home" npm test
+          mkdir -p .dsh-e2e-home/.dsh
+          HOME="$PWD/.dsh-e2e-home" DSH_HOME="$PWD/.dsh-e2e-home/.dsh" npm test

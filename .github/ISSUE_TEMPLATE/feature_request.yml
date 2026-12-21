@@ -6,7 +6,7 @@ body:
     id: problem
     attributes:
       label: 想解决的问题
-      description: 目前的使用痛点是什么？
+      description: 描述具体操作、当前困难和期望结果，请勿粘贴登录信息。
     validations:
       required: true
   - type: textarea
