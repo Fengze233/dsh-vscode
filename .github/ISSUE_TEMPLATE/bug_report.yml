@@ -6,7 +6,7 @@ body:
     id: version
     attributes:
       label: 插件版本
-      placeholder: 例如 0.2.1（VS Code 扩展面板中查看）
+      placeholder: 例如 0.5.5（VS Code 扩展面板中查看）
     validations:
       required: true
   - type: input
@@ -34,4 +34,4 @@ body:
     id: logs
     attributes:
       label: 日志
-      description: "命令面板执行 `DSH: 查看日志` 后复制相关输出"
+      description: "命令面板执行 `DSH: 查看日志` 后仅复制相关输出。删除启动网址、Cookie、密钥及个人路径"
