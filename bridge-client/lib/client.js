@@ -639,6 +639,7 @@ window.__ModuleLoader__.load({
 
     // —— 接收父页面消息：握手 + 剪贴板回执 ——
     function onParentMessage(e) {
+      if (e.source !== parent || parent === window) return;
       const d = e.data;
       if (!d || typeof d !== "object") return;
       // 握手：父页面下发 { kind: 'bridgeHello', token }，校验非空后回执 bridgeAck
@@ -843,8 +844,12 @@ window.__ModuleLoader__.load({
     // 经桥接把一张图片落盘到扩展宿主侧（工作区根），成功返回绝对路径，失败/超时返回 null
     function saveImageViaBridge(b64, name, requestId) {
       return new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(null), 5000);
+        const timer = setTimeout(() => {
+          window.removeEventListener("message", onAck);
+          resolve(null);
+        }, 5000);
         function onAck(e) {
+          if (e.source !== parent) return;
           const parsed = parseSaveImageAck(e.data, requestId);
           if (!parsed) return;
           clearTimeout(timer);

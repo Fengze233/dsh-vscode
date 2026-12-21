@@ -699,12 +699,16 @@ test('stdout 日志打码 token（日志零明文），onLaunchUrl 回调仍收�
   h.probeQueue = ['foreign', 'down', 'dsh'];
   const done = h.manager.ensureRunning();
   await waitFor(() => h.child !== null);
-  h.child!.emitStdout('dsh web: http://127.0.0.1:3081/?token=SECRETTOKEN0123456789 (LAN: http://192.168.1.5:3081/?token=SECRETTOKEN0123456789)\n');
+  h.child!.emitStdout('dsh web: http://127.0.0.1:3081/?tok');
+  h.child!.emitStdout('en=SECRETTOKEN0123456789 (LAN: http://192.168.1.5:3081/?token=SECRETTOKEN0123456789)\n');
+  h.child!.emitStderr('URL ?token=SECRET');
+  h.child!.emitStderr('TOKEN0123456789\n');
   const s = await done;
   assert.equal(s.state, 'ready');
   assert.equal(launchUrls.length, 1);
   assert.ok(launchUrls[0].includes('token=SECRETTOKEN0123456789'), '解析回调必须使用原文 token');
-  assert.ok(!logs.some((l) => l.includes('SECRETTOKEN0123456789')), '输出日志不得出现明文 token');
+  assert.ok(logs.some(l => l.includes('[stderr] URL ?token=***')));
+  assert.ok(!logs.some((l) => l.includes('TOKEN0123456789')), '输出日志不得出现明文 token');
   h.manager.dispose();
 });
 

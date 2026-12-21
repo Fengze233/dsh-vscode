@@ -75,8 +75,8 @@ function loadBridge(opts: {
   const docElements = new Map<string, any>();
   let loadedPlugin: any = null;
 
-  const emitWin = (type: string, data: unknown) => {
-    for (const fn of windowListeners.get(type) ?? []) fn({ data });
+  const emitWin = (type: string, data: unknown, source: unknown = parent) => {
+    for (const fn of windowListeners.get(type) ?? []) fn({ data, source });
   };
   const emitDoc = (type: string, ev: unknown) => {
     for (const fn of docListeners.get(type) ?? []) fn(ev);
@@ -1343,6 +1343,8 @@ test('焦点环：DSH 页面获得/失去焦点时向父页面发 iframeFocus（
   const b = loadBridge({ fetch: async () => jsonResponse({}) });
   try {
     b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'unexpected' }, {});
+    assert.equal(b.parentMessages.some((m: any) => m.kind === 'bridgeAck'), false);
     b.emitWin('focus', {});
     assert.equal(b.parentMessages.filter((m: any) => m.kind === 'iframeFocus').length, 0, '未握手不上报');
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });

@@ -101,8 +101,6 @@ export class ServiceManager {
   private noOpenDisabled = false;
   /** 最近一次启动子进程的 stderr 缓冲（有界，用于识别 "unknown option '--no-open'" 崩溃根因） */
   private childStderr = '';
-  /** stdout 行拆分缓冲：data 事件可能任意分片，跨 chunk 的行先缓存，遇换行再解析 */
-  private stdoutPartial = '';
   private disposed = false;
   /** 父进程退出时杀掉子进程，防止僵尸（stopOnExit=false 时移除） */
   private parentExitHook = (): void => {
@@ -348,7 +346,7 @@ export class ServiceManager {
       if (lastStart.candidateLog !== undefined && lastStart.candidateLog.length > 0) {
         this.deps.log(`[process] 候选尝试: ${lastStart.candidateLog.join(' | ')}`);
       }
-      this.deps.log(`[process] 启动命令: ${lastStart.command} ${lastStart.args.join(' ')}`);
+      this.deps.log(`[process] 启动命令: ${lastStart.command}（${lastStart.args.length} 个参数）`);
     }
 
     // spawn 的 ENOENT 通过 'error' 事件异步到达，用标志位让等待循环立即失败
@@ -372,19 +370,36 @@ export class ServiceManager {
         this.set({ state: 'failed', error: 'err.dshNotFound' });
       }
     });
+    // 按进程、按流累计完整行后再脱敏，避免分片输出暴露启动凭据。
+    const tails = { stdout: '', stderr: '' };
+    const dropping = { stdout: false, stderr: false };
+    const logLines = (stream: keyof typeof tails, text: string) => {
+      const rows = (tails[stream] + text).split('\n');
+      tails[stream] = rows.pop() ?? '';
+      if (dropping[stream] && rows.length) {
+        rows.shift();
+        dropping[stream] = false;
+      }
+      if (tails[stream].length > 65536) {
+        tails[stream] = '';
+        dropping[stream] = true;
+      }
+      const lines = rows.filter(line => line.length <= 65536);
+      for (const line of lines) {
+        const safe = line.replace(/([?&]token=)[^\s&#)]+/gi, '$1***');
+        if (safe.trim()) this.deps.log(`[${stream}] ${safe.trimEnd()}`);
+      }
+      return lines;
+    };
     child.on('exit', () => {
       childExited = true;
       this.handleUnexpectedExit(child);
     });
     child.stdout?.on('data', (chunk) => {
-      const text = chunk.toString();
-      // 日志打码：启动网址行含一次性登录 token，输出通道不做可复制凭据残留
-      this.deps.log(`[stdout] ${text.replace(/([?&]token=)[A-Za-z0-9_-]+/g, '$1***').trimEnd()}`);
+      const lines = logLines('stdout', chunk.toString());
+      if (child !== this.child) return;
       // 行级解析启动网址（0.1.2 打印 `dsh web: http://127.0.0.1:<port>/?token=<43字符>`），
       // 供扩展兑换浏览器会话 cookie（解析用原文，打码只作用于日志文本）。
-      this.stdoutPartial += text;
-      const lines = this.stdoutPartial.split('\n');
-      this.stdoutPartial = lines.pop() ?? '';
       for (const line of lines) {
         const url = parseLaunchUrlLine(line);
         if (url === null) continue; // 噪音行：忽略
@@ -404,7 +419,7 @@ export class ServiceManager {
         this.childStderr += text;
         if (this.childStderr.length > 8192) this.childStderr = this.childStderr.slice(-4096);
       }
-      this.deps.log(`[stderr] ${text.trimEnd()}`);
+      logLines('stderr', text);
     });
 
     // 等待就绪：轮询探测直到 ready / 子进程退出 / 超时
