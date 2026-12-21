@@ -4,6 +4,8 @@
 //       本模块只负责运行时动态文案（状态栏、占位页、错误提示、日志等）。
 const messages = {
   en: {
+    'bridge.directory': 'Cannot open a directory as a file or diff: {path}',
+    'bridge.repoDirectory': 'Git repository at {path} (HEAD {detail}). Open the repository to inspect individual files.',
     // 面板占位页
     'panel.loading': 'Starting DSH service…',
     'panel.detecting': 'Checking DSH service…',
@@ -141,6 +143,8 @@ const messages = {
     'log.surfaceEditorTab': 'Editor Tab',
   },
   zh: {
+    'bridge.directory': '无法将目录作为文件或差异打开：{path}',
+    'bridge.repoDirectory': '「{path}」是 Git 仓库，最近提交为 {detail}。请在该仓库内查看具体文件。',
     'panel.loading': '正在启动 DSH 服务…',
     'panel.detecting': '正在检查 DSH 服务…',
     'panel.waiting': '正在等待 DSH 服务就绪…',

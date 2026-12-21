@@ -1338,3 +1338,23 @@ test('跨文件夹历史会话：DOM 的 data-conversation-session 优先于 uiW
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('焦点环：DSH 页面获得/失去焦点时向父页面发 iframeFocus（未握手不上报）', () => {
+  const b = loadBridge({ fetch: async () => jsonResponse({}) });
+  try {
+    b.apply();
+    b.emitWin('focus', {});
+    assert.equal(b.parentMessages.filter((m: any) => m.kind === 'iframeFocus').length, 0, '未握手不上报');
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    b.emitWin('focus', {});
+    let msgs = b.parentMessages.filter((m: any) => m.kind === 'iframeFocus');
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].focused, true);
+    b.emitWin('blur', {});
+    msgs = b.parentMessages.filter((m: any) => m.kind === 'iframeFocus');
+    assert.equal(msgs.length, 2);
+    assert.equal(msgs[1].focused, false);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});

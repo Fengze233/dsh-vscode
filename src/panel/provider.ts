@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs/promises';
 import { ServiceManager } from '../service/manager';
 import { handleBridgeMessage } from '../bridge/host';
-import { readGitOriginal } from '../bridge/git-original';
+import { describeNestedGitRepo, readGitOriginal } from '../bridge/git-original';
 import type { SnapshotFile, SnapshotTurnInput } from '../bridge/changes-snapshots';
 import { classifyRemote, toLocalhostUrl, type RemoteKind } from '../remote';
 import { t } from '../i18n';
@@ -487,7 +487,21 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       },
       // 「在 VS Code 里看改动」：读当前文件文本 + git HEAD 基线 + 打开原生 diff。
       // 读不到（二进制/不存在）时由 host 回退成直接打开文件，绝不让点击变哑。
-      readGitOriginal: async (p) => await readGitOriginal(p),
+      readGitOriginal: async (p) => vscode.workspace.isTrusted ? readGitOriginal(p) : null,
+      // 目录 / 嵌套 git 仓库（gitlink）的改动：不能当文本文件 diff，明确提示而不是静默无反应
+      isDirectory: async (p) => {
+        try {
+          const stat = await vscode.workspace.fs.stat(vscode.Uri.file(p));
+          return (stat.type & vscode.FileType.Directory) !== 0;
+        } catch {
+          return false;
+        }
+      },
+      describeGitRepo: async (p) => {
+        if (!vscode.workspace.isTrusted) return null;
+        const info = await describeNestedGitRepo(p);
+        return info === null ? null : { head: info.head, subject: info.subject };
+      },
       readFileText: async (p) => {
         try {
           const buf = await nodeFs.readFile(p);

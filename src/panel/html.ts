@@ -158,6 +158,13 @@ iframe.frame { position: fixed; inset: 0; width: 100%; height: 100%; border: non
   transform: scale(var(--dshv-zoom, 1));
   transform-origin: 0 0;
 }
+/* 键盘焦点环：DSH iframe 持有键盘焦点时，沿面板边缘画一圈主题色描边，提示此时快捷键落在 DSH。
+   纯视觉浮层（pointer-events:none 不挡点击；z-index 低于麦克风提示的 20）。 */
+.frame-ring { position: fixed; inset: 0; z-index: 10; pointer-events: none; opacity: 0; transition: opacity .12s ease-out;
+  /* 跟随 VS Code 面板圆角（modern UI 的 --vscode-cornerRadius-large，默认 8px），否则焦点环四角是方的 */
+  border-radius: var(--vscode-cornerRadius-large, 8px);
+  box-shadow: inset 0 0 0 2px var(--vscode-focusBorder, #007fd4); }
+.frame-ring.visible { opacity: 1; }
 `;
 
 /**
@@ -235,6 +242,14 @@ if (iframeEl) {
   const WORKSPACE_ROOT = ${JSON.stringify(workspaceRoot).replace(/</g, '\\u003c')};
   const BOOTSTRAP_WORKSPACE = ${bootstrapWorkspace ? 'true' : 'false'};
   let bridgeAcked = false;
+  // 焦点环：DSH iframe 自己上报「是否持有键盘焦点」（iframeFocus），这里只切换浮层可见性（纯视觉）。
+  // 外层文档无法读取跨源 iframe 内部焦点；iframe 的 window focus/blur 与 document.hasFocus() 才准确。
+  const frameRingEl = document.querySelector('.frame-ring');
+  function setFrameFocus(focused) {
+    if (frameRingEl) frameRingEl.classList.toggle('visible', focused === true);
+  }
+  // iframe 重载后旧焦点状态作废，等待桥接重新上报（用 onload：不碰 hello 重试循环的 load 依赖约束）
+  iframeEl.onload = () => setFrameFocus(false);
   // 发送目标判定：DSH 页面装在 vscode-webview 的 service worker 里，若它重写了 iframe 的
   // 真实 origin（remote 实测 e.origin 回流为 vscode-webview://<uuid>），用 iframe.src 推导的
   // origin 作 targetOrigin 会让 postMessage 直接抛错（61 次 hello 一条都发不出去，见 issue #13）。
@@ -324,6 +339,11 @@ if (iframeEl) {
     }
     // —— 上行：iframe 发来的消息，source + origin 双重校验 ——
     if (e.source !== iframeEl.contentWindow || !isAllowedBridgeOrigin(e.origin)) return;
+    // 键盘焦点环：DSH iframe 上报自己是否持有焦点（纯视觉，不转发给扩展宿主）
+    if (d && d.kind === 'iframeFocus' && typeof d.focused === 'boolean') {
+      setFrameFocus(d.focused);
+      return;
+    }
     // 握手回执：统一形状 { kind:'bridgeAck', ok }（不带 token 字段），只读 ok
     if (d && d.kind === 'bridgeAck') {
       bridgeAcked = true;
@@ -704,6 +724,8 @@ export function readyPage(
     // allow 里必须显式放行 microphone：跨源 iframe 默认被 Permissions Policy 拦掉 getUserMedia，
     // 表现就是 DSH 语音输入里那句「麦克风权限未开启」——放行后才会走到 VS Code/系统的权限询问。
     `<div class="frame-zoom"${zoomAttr}><iframe id="dsh-frame" class="frame" allow="clipboard-write; microphone" src="${url}"></iframe></div>` +
+      // 焦点环浮层：DSH iframe 持有焦点时显示（桥接通过 iframeFocus 消息切换 .visible）
+      `<div class="frame-ring" aria-hidden="true"></div>` +
       // 麦克风不可用提示（用户关掉一次后不再渲染；脚本按 Permissions Policy 决定是否显示）
       (micHint
         ? `<div id="dsh-mic-hint" class="mic-hint" hidden>` +

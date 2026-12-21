@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readGitOriginal } from '../../src/bridge/git-original';
+import { describeNestedGitRepo, readGitOriginal } from '../../src/bridge/git-original';
 
 const hasGit = (() => {
   try {
@@ -74,5 +74,32 @@ test('仓库外的绝对路径返回 null（不越界读别的仓库）', { skip
   } finally {
     rmSync(repo, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('describeNestedGitRepo：只认本身是工作区根的目录，返回 HEAD 短哈希与提交说明', { skip: !hasGit }, async () => {
+  const outer = makeRepo();
+  try {
+    const inner = join(outer, 'nested');
+    mkdirSync(inner);
+    git(inner, ['init', '-q']);
+    writeFileSync(join(inner, 'a.txt'), 'x\n');
+    git(inner, ['add', 'a.txt']);
+    git(inner, ['commit', '-qm', 'inner commit']);
+    const head = git(inner, ['rev-parse', '--short', 'HEAD']).trim();
+    assert.deepEqual(await describeNestedGitRepo(inner), { head, subject: 'inner commit' });
+    // 外层仓库里的普通子目录不是工作区根 → null（避免误把外层仓库当嵌套仓库）
+    const sub = join(outer, 'sub');
+    mkdirSync(sub);
+    assert.equal(await describeNestedGitRepo(sub), null);
+    // 非 git 目录 → null
+    const plain = mkdtempSync(join(tmpdir(), 'dsh-git-plain2-'));
+    try {
+      assert.equal(await describeNestedGitRepo(plain), null);
+    } finally {
+      rmSync(plain, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
   }
 });
