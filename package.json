@@ -40,7 +40,8 @@
     "onCommand:dsh.cleanupLoginRecords",
     "onCommand:dsh.addToChat",
     "onCommand:dsh.addFolderToChat",
-    "onCommand:dsh.copyLogs"
+    "onCommand:dsh.copyLogs",
+    "onCommand:dsh.openDiffSource"
   ],
   "contributes": {
     "viewsContainers": {
@@ -182,6 +183,11 @@
         "title": "%dsh.cmd.addSelectionToChat.title%",
         "category": "DSH",
         "enablement": "editorHasSelection"
+      },
+      {
+        "command": "dsh.openDiffSource",
+        "title": "%dsh.cmd.openDiffSource.title%",
+        "icon": "$(go-to-file)"
       }
     ],
     "menus": {
@@ -209,6 +215,11 @@
           "command": "dsh.openFromTitle",
           "group": "navigation@0",
           "when": "editorIsOpen"
+        },
+        {
+          "command": "dsh.openDiffSource",
+          "group": "navigation@1",
+          "when": "isInDiffEditor && resourceScheme == dsh-diff"
         }
       ],
       "view/title": [
@@ -236,6 +247,12 @@
           "command": "dsh.showLogs",
           "when": "view == dsh.panel || view == dsh.panel.secondary",
           "group": "navigation@5"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "dsh.openDiffSource",
+          "when": "isInDiffEditor && resourceScheme == dsh-diff"
         }
       ]
     },

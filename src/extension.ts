@@ -1151,6 +1151,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('dsh.addFolderToChat', (uri?: vscode.Uri, uris?: vscode.Uri[]) => addToChat(uri, uris)),
     // 编辑器右键「将所选内容添加到 DSH 中」：菜单标题是「文件 + 行号范围」引用（v0.5.2）
     vscode.commands.registerCommand('dsh.addSelectionToChat', () => addSelectionToChat()),
+    // DSH 的 diff 编辑器标题栏 / 命令面板：两侧是虚拟快照文档，这里跳回磁盘上的真实当前文件
+    vscode.commands.registerCommand('dsh.openDiffSource', (resource?: vscode.Uri) => diffViewer.openSource(resource)),
     vscode.commands.registerCommand('dsh.openExternal', () => openExternal()),
     vscode.commands.registerCommand('dsh.restart', () => void manager?.restart()),
     vscode.commands.registerCommand('dsh.stop', () => void manager?.stop()),
