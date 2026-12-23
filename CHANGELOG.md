@@ -2,7 +2,7 @@
 
 ### 面板与编辑器
 
-- **对话里的图片可在 VS Code 中打开**：以前点对话中的图片只在 DSH iframe 内弹原图 lightbox，面板较小时看不清。现在桥接拦截图片缩略图按钮的点击，在 iframe 内把图片（`blob:`/`data:` URL）读成 data URL 发给扩展；扩展按内容哈希写入 `globalStorage/images/` 并用 VS Code 的图片预览打开（`vscode.open`，可缩放、可拉大窗口）。历史消息与用户上传的对话图片都适用；普通浏览器/未握手时保持 DSH 原生 lightbox。
+- **对话里的图片可在 VS Code 中打开**：以前点对话中的图片只在 DSH iframe 内弹原图 lightbox，面板较小时看不清。现在桥接拦截两类图片按钮的点击——附件/历史消息的缩略图（`MessageImage`），以及 Markdown 正文中的图片（含助手回复里的截图，`LoadedMarkdownImage` 的 `imageButton`）——在 iframe 内把图片（`blob:`/`data:`/URL）读成 data URL 发给扩展；扩展按内容哈希写入 `globalStorage/images/` 并用 VS Code 的图片预览打开（`vscode.open`，可缩放、可拉大窗口）。普通浏览器/未握手时保持 DSH 原生 lightbox。
 
 ## [0.5.5] - 2026-12-21
 
