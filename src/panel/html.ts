@@ -73,6 +73,8 @@ export type PanelMessage =
     }
   /** 桥接查询：这一轮哪些文件下标已有持久化全文快照（点击快路径判断用） */
   | { type: 'bridgeSnapshotStateQuery'; requestId: string; sessionId: string; seq: number }
+  /** 桥接上报：当前显示的会话 id 变化（扩展持久化，Reload Window 后恢复用） */
+  | { type: 'bridgeActiveSession'; sessionId: string }
   /** 一轮快照保存完成回执（扩展 → 页面）：indices 为该轮已存快照的文件下标 */
   | { type: 'bridgeSnapshotTurnAck'; sessionId: string; seq: number; indices: number[] }
   /** 快照下标查询回执（扩展 → 页面） */
@@ -228,6 +230,7 @@ function bridgeHandshakeScript(
   imageFallback: boolean,
   workspaceRoot: string,
   bootstrapWorkspace: boolean,
+  restoreSessionId = '',
 ): string {
   return `
 // dsh-bridge-handshake：DSH 页面桥接握手与消息路由（上行转发 + 剪贴板回执下行转发）
@@ -241,6 +244,8 @@ if (iframeEl) {
   // BOOTSTRAP_WORKSPACE 只对「新开的编辑区标签页」为 true（恢复的标签页由扩展侧给 false）。
   const WORKSPACE_ROOT = ${JSON.stringify(workspaceRoot).replace(/</g, '\\u003c')};
   const BOOTSTRAP_WORKSPACE = ${bootstrapWorkspace ? 'true' : 'false'};
+  // Reload Window 后恢复上次对话：扩展持久化的最近活跃会话 id（空串 = 不恢复 / 走原来的行为）。
+  const RESTORE_SESSION_ID = ${JSON.stringify(restoreSessionId).replace(/</g, '\\u003c')};
   let bridgeAcked = false;
   // 焦点环：DSH iframe 自己上报「是否持有键盘焦点」（iframeFocus），这里只切换浮层可见性（纯视觉）。
   // 外层文档无法读取跨源 iframe 内部焦点；iframe 的 window focus/blur 与 document.hasFocus() 才准确。
@@ -342,6 +347,11 @@ if (iframeEl) {
     // 键盘焦点环：DSH iframe 上报自己是否持有焦点（纯视觉，不转发给扩展宿主）
     if (d && d.kind === 'iframeFocus' && typeof d.focused === 'boolean') {
       setFrameFocus(d.focused);
+      return;
+    }
+    // 当前显示的会话变化：转发给扩展，扩展持久化后用于 Reload Window 时恢复对话
+    if (d && d.kind === 'activeSession' && typeof d.sessionId === 'string' && d.sessionId !== '') {
+      vscode.postMessage({ type: 'bridgeActiveSession', sessionId: d.sessionId });
       return;
     }
     // 握手回执：统一形状 { kind:'bridgeAck', ok }（不带 token 字段），只读 ok
@@ -466,6 +476,7 @@ if (iframeEl) {
       iframeEl.contentWindow.postMessage({
         kind: 'bridgeHello', token: TOKEN, imageFallback: IMAGE_FALLBACK,
         workspaceRoot: WORKSPACE_ROOT, bootstrapWorkspace: BOOTSTRAP_WORKSPACE,
+        restoreSessionId: RESTORE_SESSION_ID,
       }, '*');
     }
   };
@@ -698,6 +709,8 @@ export function readyPage(
     workspaceRoot?: string;
     /** 新开标签页时是否让 DSH 切到该工作区并打开空白会话（一次性，恢复的标签页为 false） */
     bootstrapWorkspace?: boolean;
+    /** Reload Window 后要恢复的会话 id（空串/缺省 = 不恢复，走原来的行为） */
+    restoreSessionId?: string;
   },
   zoomLevel = 1,
   micHint = true,
@@ -710,6 +723,7 @@ export function readyPage(
       bridge.imageFallback === true,
       bridge.workspaceRoot ?? '',
       bridge.bootstrapWorkspace === true,
+      bridge.restoreSessionId ?? '',
     )}</script>`
     : '';
   // 缩放：只对非 1 的档位写入内联变量（1 时保持历史 DOM，零行为变化）

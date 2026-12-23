@@ -348,3 +348,13 @@ test('readyPage 为 DSH iframe 焦点环提供浮层、主题色描边与 iframe
   assert.ok(html.includes('setFrameFocus(d.focused)'), '应按上报切换焦点环');
   assert.ok(html.includes("iframeEl.onload = () => setFrameFocus(false)"), 'iframe 重载后应复位焦点环');
 });
+
+test('readyPage 携带 Reload 恢复会话 id，并转发桥接的 activeSession 上报', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true, restoreSessionId: 'session-restore-1' });
+  assert.ok(html.includes('const RESTORE_SESSION_ID = "session-restore-1";'), '应把恢复会话 id 写进握手脚本');
+  assert.ok(html.includes('restoreSessionId: RESTORE_SESSION_ID'), 'hello 应携带 restoreSessionId');
+  assert.ok(html.includes("kind === 'activeSession'"), '应接收桥接的当前会话上报');
+  assert.ok(html.includes("type: 'bridgeActiveSession'"), '应转发 bridgeActiveSession 给扩展宿主');
+  const plain = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  assert.ok(plain.includes('const RESTORE_SESSION_ID = "";'), '缺省为空串（不恢复）');
+});

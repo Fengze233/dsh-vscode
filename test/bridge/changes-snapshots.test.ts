@@ -2,7 +2,7 @@
 // 覆盖：按坐标/按路径读取、blob 去重、合并、并发、超限跳过、过期、损坏容错、跨实例读取。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChangesSnapshotStore, snapshotStoreFor, type SnapshotFileInput } from '../../src/bridge/changes-snapshots';
@@ -252,6 +252,24 @@ test('损坏索引：忽略非法内容地址和会话坐标不匹配的记录',
     const next = new ChangesSnapshotStore(root);
     assert.equal(await next.hasTurn('s', 1), false);
     assert.equal(await next.hasTurn('other', 2), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('重复保存完全相同的快照是幂等 no-op：不重写 index.json', async () => {
+  const root = await makeRoot();
+  try {
+    const store = new ChangesSnapshotStore(root, () => 1_000_000);
+    const input = { sessionId: 's1', seq: 1, files: [file(0, 'src/a.ts', 'old\n', 'new\n')] };
+    await store.saveTurn(input);
+    const indexPath = join(root, 'index.json');
+    const first = await stat(indexPath);
+    await new Promise((r) => setTimeout(r, 30));
+    await store.saveTurn({ ...input, files: [file(0, 'src/a.ts', 'old\n', 'new\n')] });
+    const second = await stat(indexPath);
+    assert.equal(second.mtimeMs, first.mtimeMs, '内容没变时不应重写 index.json（Reload 重放历史 summary 不产生写盘）');
+    assert.equal((await store.findByCoordinates('s1', 1, 0))?.after, 'new\n');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

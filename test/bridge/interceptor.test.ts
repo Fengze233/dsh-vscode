@@ -1360,3 +1360,111 @@ test('焦点环：DSH 页面获得/失去焦点时向父页面发 iframeFocus（
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('Reload 恢复：hello 带 restoreSessionId 时用 uiWorkspace.openSession 切回该会话（不触发工作区空白会话绑定）', async () => {
+  let current = 'blank-session';
+  const opened: string[] = [];
+  let created = 0;
+  const sessionsList = {
+    phase: 'ready',
+    ids: ['blank-session', 'target-session'],
+    byId: { 'blank-session': { id: 'blank-session', cwd: '/ws' }, 'target-session': { id: 'target-session', cwd: '/ws' } },
+  };
+  const uiWorkspace = {
+    selection: { getSnapshot: () => ({ sessionId: current }) },
+    openSession(id: string) { opened.push(id); current = id; },
+    async openWorkspace() { opened.push('open-workspace'); },
+  };
+  const ctx = {
+    inject: (_names: string[], cb: () => void) => cb(),
+    get: (name: string) => {
+      if (name === 'workspaces') {
+        return {
+          list: { getSnapshot: () => ({ phase: 'ready', items: [] }) },
+          create: async () => { created += 1; return { workspaceId: 'w1' }; },
+        };
+      }
+      if (name === 'uiWorkspace') return uiWorkspace;
+      if (name === 'sessions') return { list: { getSnapshot: () => sessionsList } };
+      return undefined;
+    },
+  };
+  const b = loadBridge({ fetch: async () => jsonResponse({}), ctx });
+  try {
+    b.apply();
+    b.emitWin('message', {
+      kind: 'bridgeHello', token: 'tok', imageFallback: true,
+      workspaceRoot: '/ws', bootstrapWorkspace: true, restoreSessionId: 'target-session',
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(opened, ['target-session'], '应调用 openSession 切回目标会话，而不是 openWorkspace 打开空白会话');
+    assert.equal(created, 0, '有恢复目标时不得触发工作区绑定（空白会话）');
+    const active = b.parentMessages.filter((m: any) => m.kind === 'activeSession').map((m: any) => m.sessionId);
+    assert.ok(active.includes('target-session'), '恢复后上报当前活跃会话：' + JSON.stringify(active));
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('桥接上报当前显示会话（activeSession），扩展据此持久化供下次 Reload 恢复', () => {
+  const ctx = {
+    get: (name: string) => (name === 'uiWorkspace'
+      ? { selection: { getSnapshot: () => ({ sessionId: 's-current' }) } }
+      : name === 'workspaces'
+        ? { list: { getSnapshot: () => ({ phase: 'ready', items: [] }) } }
+        : name === 'sessions'
+          ? { list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) } }
+          : undefined),
+  };
+  const b = loadBridge({ fetch: async () => jsonResponse({}), ctx });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const reports = b.parentMessages.filter((m: any) => m.kind === 'activeSession');
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].sessionId, 's-current');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('快照采集：扩展已确认存在的文件跳过 /api/changes.diff（Reload 重放历史 summary 不重抓旧快照）', async () => {
+  const SUMMARY = {
+    turn: 5, cwd: '/ws', total: 2, added: 2, deleted: 1,
+    files: [
+      { path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 1 },
+      { path: 'src/b.ts', display: 'src/b.ts', added: 1, deleted: 0 },
+    ],
+  };
+  const DIFF_B = {
+    kind: 'text', path: 'src/b.ts', display: 'src/b.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: [' a', '+b'] }],
+  };
+  const diffUrls: string[] = [];
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      if (url.includes('/api/changes.diff')) {
+        diffUrls.push(url);
+        if (url.includes('index=1')) return jsonResponse(DIFF_B);
+        return jsonResponse({}, 404);
+      }
+      return jsonResponse({}, 404);
+    },
+    snapshotIndices: () => [0],
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(diffUrls.length, 1, '只应对没有快照的文件请求 diff：' + JSON.stringify(diffUrls));
+    assert.ok(diffUrls[0].includes('index=1'), '应跳过已有快照的 index=0');
+    const snaps = b.parentMessages.filter((m: any) => m.kind === 'snapshotTurn');
+    assert.equal(snaps.length, 1);
+    assert.deepEqual((plain(snaps[0].files) as any[]).map((f) => f.index), [1]);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});

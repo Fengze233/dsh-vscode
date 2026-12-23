@@ -58,6 +58,10 @@ export interface PanelProviderUiOpts {
    * 绑定成功/失败都会回调一次（页面销毁时不会回调）。
    */
   onWorkspaceBootstrapAck?: (ok: boolean, reason?: string) => void;
+  /** 当前应恢复的会话 id（Reload Window 后恢复上次对话；未提供/undefined = 不恢复） */
+  lastSessionId?: () => string | undefined;
+  /** 桥接上报当前显示的会话发生变化（扩展持久化，供下次 Reload 恢复） */
+  onActiveSession?: (sessionId: string) => void;
   /**
    * 用 VS Code 原生 diff 打开一个文件的改动（v0.6.0：会话里「本轮改动」卡片）。
    * before 是基线文本（git HEAD，新增文件为空串）；缺省时回退为直接打开文件。
@@ -430,6 +434,10 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
         void handleBridgeMessage(msg, this.bridgeDeps());
         break;
+      case 'bridgeActiveSession':
+        // 桥接上报当前显示的会话变化：交给扩展持久化（Reload Window 后恢复用）
+        if (typeof msg.sessionId === 'string' && msg.sessionId !== '') this.ui.onActiveSession?.(msg.sessionId);
+        break;
       case 'bridgeAck':
         // 握手回执：通知注入的回调（Task 7 据此评估桥接状态；version 供日志确认桥接代码版本）
         this.onBridgeAck?.(msg.ok, msg.version);
@@ -664,6 +672,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
           // 旧地址」的不同步白屏（issue #13-2：frameHosts 原先有两处互相覆盖的构造）。
           const frameUrl = this.pendingExternalUrl ?? s.url ?? this.rawUrl();
           ctx.frameHosts = [new URL(frameUrl).origin];
+          const lastSessionId = this.ui.lastSessionId?.();
           html = readyPage(
             frameUrl,
             ctx,
@@ -672,10 +681,12 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
               enabled: this.bridgeEnabled(), // 由 dsh.bridge.enabled 配置驱动（Task 7 接入）
               imageFallback: this.imageFallback(), // v0.3.0：降级开关随握手消息带给桥接客户端
               workspaceRoot: this.workspaceRoot(), // v0.5.1：新标签页绑定 VS Code 工作区（无文件夹时 undefined）
+              // Reload Window 后恢复上次对话：把扩展持久化的最近活跃会话发给桥接；有它时不再请求工作区空白会话
+              ...(typeof lastSessionId === 'string' && lastSessionId !== '' ? { restoreSessionId: lastSessionId } : {}),
               // 收到绑定完成回执后不再请求：页面重渲染（缩放/鉴权刷新）会重载 iframe，
               // 早停会把桥接侧还没跑完的异步绑定打断，所以必须等回执而不是等握手
               bootstrapWorkspace: (() => {
-                const bootstrap = this.workspaceBootstrapDone
+                const bootstrap = this.workspaceBootstrapDone || (typeof lastSessionId === 'string' && lastSessionId !== '')
                   ? false
                   : (this.ui.bootstrapWorkspace?.() ?? false);
                 if (bootstrap) this.workspaceBootstrapRequested = true;

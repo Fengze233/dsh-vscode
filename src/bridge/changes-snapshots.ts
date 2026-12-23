@@ -205,17 +205,30 @@ export class ChangesSnapshotStore {
       if (typeof file.before !== 'string' || typeof file.after !== 'string') continue;
       if (Buffer.byteLength(file.before, 'utf8') > MAX_FILE_BYTES) continue;
       if (Buffer.byteLength(file.after, 'utf8') > MAX_FILE_BYTES) continue;
-      files.set(file.index, {
+      const next: FileRecord = {
         index: file.index,
         path: file.path,
         ...(typeof file.display === 'string' && file.display !== '' ? { display: file.display } : {}),
         absolutePath: file.absolutePath,
         beforeHash: sha1(file.before),
         afterHash: sha1(file.after),
-      });
+      };
+      const previous = files.get(file.index);
+      if (previous !== undefined
+        && previous.path === next.path
+        && previous.display === next.display
+        && previous.absolutePath === next.absolutePath
+        && previous.beforeHash === next.beforeHash
+        && previous.afterHash === next.afterHash) {
+        // 已有完全相同的快照：不改记录，也不触发重写 index / gc（Reload 后历史 summary 重放时省磁盘和 CPU）
+        continue;
+      }
+      files.set(file.index, next);
       added = true;
     }
     if (files.size === 0) return;
+    // 请求里的文件全都与已有记录一致：幂等 no-op，不重写 index.json，也不遍历 stat 全部 blob
+    if (!added && existing !== undefined) return;
 
     const record: TurnRecord = {
       sessionId: input.sessionId,
