@@ -1360,3 +1360,70 @@ test('焦点环：DSH 页面获得/失去焦点时向父页面发 iframeFocus（
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('Reload 恢复：hello 带 restoreSessionId 时用 uiWorkspace.openSession 切回该会话（不触发工作区空白会话绑定）', async () => {
+  let current = 'blank-session';
+  const opened: string[] = [];
+  let created = 0;
+  const sessionsList = {
+    phase: 'ready',
+    ids: ['blank-session', 'target-session'],
+    byId: { 'blank-session': { id: 'blank-session', cwd: '/ws' }, 'target-session': { id: 'target-session', cwd: '/ws' } },
+  };
+  const uiWorkspace = {
+    selection: { getSnapshot: () => ({ sessionId: current }) },
+    openSession(id: string) { opened.push(id); current = id; },
+    async openWorkspace() { opened.push('open-workspace'); },
+  };
+  const ctx = {
+    inject: (_names: string[], cb: () => void) => cb(),
+    get: (name: string) => {
+      if (name === 'workspaces') {
+        return {
+          list: { getSnapshot: () => ({ phase: 'ready', items: [] }) },
+          create: async () => { created += 1; return { workspaceId: 'w1' }; },
+        };
+      }
+      if (name === 'uiWorkspace') return uiWorkspace;
+      if (name === 'sessions') return { list: { getSnapshot: () => sessionsList } };
+      return undefined;
+    },
+  };
+  const b = loadBridge({ fetch: async () => jsonResponse({}), ctx });
+  try {
+    b.apply();
+    b.emitWin('message', {
+      kind: 'bridgeHello', token: 'tok', imageFallback: true,
+      workspaceRoot: '/ws', bootstrapWorkspace: true, restoreSessionId: 'target-session',
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.deepEqual(opened, ['target-session'], '应调用 openSession 切回目标会话，而不是 openWorkspace 打开空白会话');
+    assert.equal(created, 0, '有恢复目标时不得触发工作区绑定（空白会话）');
+    const active = b.parentMessages.filter((m: any) => m.kind === 'activeSession').map((m: any) => m.sessionId);
+    assert.ok(active.includes('target-session'), '恢复后上报当前活跃会话：' + JSON.stringify(active));
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('桥接上报当前显示会话（activeSession），扩展据此持久化供下次 Reload 恢复', () => {
+  const ctx = {
+    get: (name: string) => (name === 'uiWorkspace'
+      ? { selection: { getSnapshot: () => ({ sessionId: 's-current' }) } }
+      : name === 'workspaces'
+        ? { list: { getSnapshot: () => ({ phase: 'ready', items: [] }) } }
+        : name === 'sessions'
+          ? { list: { getSnapshot: () => ({ phase: 'ready', byId: {} }) } }
+          : undefined),
+  };
+  const b = loadBridge({ fetch: async () => jsonResponse({}), ctx });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const reports = b.parentMessages.filter((m: any) => m.kind === 'activeSession');
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].sessionId, 's-current');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});

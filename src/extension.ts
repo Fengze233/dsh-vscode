@@ -769,12 +769,20 @@ export function activate(context: vscode.ExtensionContext): void {
   const changesSnapshots = snapshotRoot === undefined ? undefined : snapshotStoreFor(snapshotRoot);
 
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
-  const panelUi = (bootstrapWorkspace?: () => boolean): PanelProviderUiOpts => ({
+  const panelUi = (bootstrapWorkspace?: () => boolean, restoreSessionOnLoad = true): PanelProviderUiOpts => ({
     authState: () => authSessionState,
     // 自动启动关闭时，失败/空闲页面提供「连接外部实例」入口（issue #61）
     autoStart: () => readConfig().config.autoStart,
     // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
     openDiff: (args) => diffViewer.openDiff(args),
+    // Reload Window 后恢复上次对话：只有恢复场景才把保存的 sessionId 随 hello 发给桥接
+    // （新开编辑区标签页不传这个回调，保持原来的「绑定工作区并打开空白会话」行为）
+    ...(restoreSessionOnLoad ? { lastSessionId: () => readLastSession() } : {}),
+    // 桥接上报当前显示的会话变化 → 按工作区根持久化，供下次 Reload 恢复
+    onActiveSession: (sessionId) => {
+      if (typeof sessionId !== 'string' || sessionId === '' || readLastSession() === sessionId) return;
+      void context.globalState.update(lastSessionKey(), sessionId);
+    },
     // 「本轮改动」清单缓存（重启 DSH 后回放，卡片历史保留）
     changesSummaryCache: {
       get: (key) => changesSummaryCache.get(key),
@@ -867,6 +875,13 @@ export function activate(context: vscode.ExtensionContext): void {
     const root = workspaceRootGetter();
     appendLog(t('log.workspaceBindRequest', { surface: t(surfaceKey), autoOpen: String(autoOpen), root: root ?? t('log.noWorkspaceFolder') }));
     return autoOpen && root !== undefined;
+  };
+  // 「Reload Window 后恢复上次对话」：按当前工作区根记住桥接上报的最近活跃会话 id。
+  // globalState 跨重载保留；按根区分避免在不同项目之间串会话。
+  const lastSessionKey = (): string => `dsh.lastSessionId:${workspaceRootGetter() ?? ''}`;
+  const readLastSession = (): string | undefined => {
+    const id = context.globalState.get<string>(lastSessionKey());
+    return typeof id === 'string' && id !== '' ? id : undefined;
   };
 
   // 桥接启用 getter：随时读取最新配置，供 readyPage 决定是否注入握手脚本
@@ -965,7 +980,7 @@ export function activate(context: vscode.ExtensionContext): void {
       remoteEnabledGetter,
       resolveExternalUrl,
       imageFallbackGetter,
-      panelUi(bootstrapWorkspace),
+      panelUi(bootstrapWorkspace, !fresh),
     );
     editorPanels.set(panel, provider);
     panels.push(provider); // 配置变更 / 鉴权完成时由 refreshPanels() 一并刷新

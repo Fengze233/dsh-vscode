@@ -648,7 +648,13 @@ window.__ModuleLoader__.load({
         imageFallbackEnabled = d.imageFallback === true; // v0.3.0：非视觉模型图片降级开关（随 hello 下发）
         // v0.5.1：新开编辑区标签页时绑定 VS Code 工作区（恢复的标签页不会带 bootstrapWorkspace=true）。
         // hello 每 250ms 重发一次，noteWorkspaceBootstrap 内部只认第一次。
-        noteWorkspaceBootstrap(d);
+        // Reload Window 恢复：hello 带 restoreSessionId 时优先恢复该会话，不再请求工作区空白会话。
+        if (typeof d.restoreSessionId === "string" && d.restoreSessionId !== "") {
+          noteRestoreSession(d);
+        } else {
+          noteWorkspaceBootstrap(d);
+        }
+        startActiveSessionPoll();
         // 诊断日志：页面可据此确认握手成功与降级开关状态（排查“图片上传不生效”用）
         console.log("[dsh-vscode-bridge] handshake ok, v" + BRIDGE_VERSION + ", imageFallback=" + imageFallbackEnabled);
         // 附件图片捕获已由工厂期常驻绑定（bindImageCapture），此处仅刷新开关即可生效
@@ -1399,6 +1405,105 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // —— Reload Window 后恢复上次对话 ——
+    // 扩展在 hello 里带 restoreSessionId（按工作区根持久化的最近活跃会话 id）；
+    // 有它时扩展不再请求「工作区绑定 → 空白会话」，桥接等 DSH 自己完成启动选择后，
+    // 用侧栏点击会话用的同一个接口 uiWorkspace.openSession(id) 切回上次的会话。
+    let pendingRestoreSessionId = null;
+    let restoreSessionRequested = false;
+    let restoreSessionRequestedAt = 0;
+    let restoreInFlight = false;
+
+    function noteRestoreSession(data) {
+      if (restoreSessionRequested) return;
+      const raw = data && data.restoreSessionId;
+      if (typeof raw !== "string" || raw === "") return;
+      restoreSessionRequested = true;
+      restoreSessionRequestedAt = Date.now();
+      pendingRestoreSessionId = raw;
+      maybeRestoreSession();
+    }
+
+    function maybeRestoreSession() {
+      if (pendingRestoreSessionId === null || restoreInFlight) return;
+      const services = resolveWorkspaceServices();
+      if (services === null) return; // 服务未就绪：等 ctx.inject 回调再次调用
+      const target = pendingRestoreSessionId;
+      pendingRestoreSessionId = null;
+      restoreInFlight = true;
+      void restoreSession(services, target).finally(() => {
+        restoreInFlight = false;
+        // 恢复尝试结束（无论成败）后再上报当前会话，避免启动默认会话把目标覆盖
+        reportActiveSession();
+      });
+    }
+
+    async function restoreSession(services, target) {
+      try {
+        await waitForWorkspaceLists(services, WORKSPACE_BOOTSTRAP_TIMEOUT_MS);
+        // 等 DSH 自己的启动恢复（restoreSelection）先选出一个会话，否则它随后可能把我们切回的会话顶掉
+        const deadline = Date.now() + WORKSPACE_BOOTSTRAP_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+          if (resolveCurrentSessionId(dshCtx, "")) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        if (resolveCurrentSessionId(dshCtx, "") === target) {
+          console.log("[dsh-vscode-bridge] restored session already active:", target);
+          return;
+        }
+        let rows;
+        try {
+          rows = services.sessions && services.sessions.list && services.sessions.list.getSnapshot
+            ? services.sessions.list.getSnapshot().byId
+            : undefined;
+        } catch {
+          rows = undefined;
+        }
+        if (rows && rows[target] === undefined) {
+          console.warn("[dsh-vscode-bridge] restore session skipped (not in list):", target);
+          return;
+        }
+        const uiWorkspace = services.uiWorkspace;
+        if (!uiWorkspace || typeof uiWorkspace.openSession !== "function") return;
+        uiWorkspace.openSession(target);
+        console.log("[dsh-vscode-bridge] restored session:", target);
+      } catch (err) {
+        console.warn("[dsh-vscode-bridge] restore session failed", err);
+      }
+    }
+
+    // —— 把「当前显示的会话」变化上报给扩展（扩展持久化，供下次 Reload 恢复） ——
+    let activeSessionPollStarted = false;
+    let lastReportedActiveSession = "";
+    function reportActiveSession() {
+      try {
+        if (bridgeToken === "") return;
+        // 恢复流程进行中（或还在等 DSH 服务就绪）时不要上报启动默认会话，避免把保存的目标冲掉
+        if (restoreSessionRequested && (pendingRestoreSessionId !== null || restoreInFlight)
+          && Date.now() - restoreSessionRequestedAt < 8000) return;
+        const id = resolveCurrentSessionId(dshCtx, "");
+        if (typeof id !== "string" || id === "" || id === lastReportedActiveSession) return;
+        lastReportedActiveSession = id;
+        parent.postMessage({ kind: "activeSession", sessionId: id }, "*");
+      } catch {
+        /* 忽略：只是持久化辅助，不影响页面 */
+      }
+    }
+    function scheduleNextActiveSessionPoll() {
+      const timer = setTimeout(() => {
+        reportActiveSession();
+        scheduleNextActiveSessionPoll();
+      }, 800);
+      // Node 测试沙箱：别让常驻轮询阻止进程退出（浏览器里 setTimeout 返回数字，没有 unref）
+      if (timer && typeof timer.unref === "function") timer.unref();
+    }
+    function startActiveSessionPoll() {
+      if (activeSessionPollStarted) return;
+      activeSessionPollStarted = true;
+      reportActiveSession();
+      scheduleNextActiveSessionPoll();
+    }
+
     // —— 入口：立即可绑定的拦截先挂载；图片捕获在握手后才绑定 ——
     bindLinkInterception();
     bindImageCapture(); // 附件图片捕获常驻挂载（未握手/关闭时经 imageFallbackEnabled 过滤，零干扰）
@@ -1468,6 +1573,7 @@ window.__ModuleLoader__.load({
         try {
           dshCtx.inject(["workspaces", "uiWorkspace"], () => {
             maybeBootstrapWorkspace();
+            maybeRestoreSession();
           });
         } catch (err) {
           // 极老版本 cordis 不支持 inject：退回「握手时按需 get」路径，不影响其余桥接能力
@@ -1475,6 +1581,7 @@ window.__ModuleLoader__.load({
         }
       }
       maybeBootstrapWorkspace();
+      maybeRestoreSession();
     };
     return module.exports;
   }
