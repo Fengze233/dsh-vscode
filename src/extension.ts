@@ -15,6 +15,7 @@ import { localizeLaunchUrl, parseExternalTarget, readBridgeLaunchUrl } from './s
 import { cleanupDesktopLoginCookies } from './service/loginRecords';
 import { DshPanelProvider, selectChatTarget } from './panel/provider';
 import { DiffViewer } from './panel/diff-view';
+import { openBridgeImage } from './panel/open-bridge-image';
 import { ChangesSummaryCache } from './bridge/changes-cache';
 import { snapshotStoreFor } from './bridge/changes-snapshots';
 import { StatusBarController } from './statusbar';
@@ -767,6 +768,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ? context.globalStorageUri.fsPath
     : undefined;
   const changesSnapshots = snapshotRoot === undefined ? undefined : snapshotStoreFor(snapshotRoot);
+  // 对话图片在 VS Code 里的落盘缓存目录（点开图片时写入，按内容哈希去重）
+  const bridgeImagesDir = snapshotRoot === undefined
+    ? join(homedir(), '.dsh-vscode', 'images')
+    : join(snapshotRoot, 'images');
 
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean): PanelProviderUiOpts => ({
@@ -775,6 +780,12 @@ export function activate(context: vscode.ExtensionContext): void {
     autoStart: () => readConfig().config.autoStart,
     // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
     openDiff: (args) => diffViewer.openDiff(args),
+    // 对话中的图片：桥接在 iframe 内把 blob/data 图片转成 data URL，这里写入缓存并在 VS Code 图片预览里打开
+    openImage: (args) => openBridgeImage(args.dataUrl, bridgeImagesDir),
+    onImageOpenFailed: (message) => {
+      appendLog(`[image] open failed: ${message}`);
+      void vscode.window.showWarningMessage(t('image.openFailed', { message }));
+    },
     // 「本轮改动」清单缓存（重启 DSH 后回放，卡片历史保留）
     changesSummaryCache: {
       get: (key) => changesSummaryCache.get(key),

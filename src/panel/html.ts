@@ -53,6 +53,9 @@ export type PanelMessage =
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
   | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
+  /** 对话图片：桥接在 iframe 内读成 data URL 后上送，扩展写入缓存并用 VS Code 图片预览打开 */
+  | { type: 'bridgeOpenImage'; dataUrl: string; name?: string; alt?: string }
+  | { type: 'bridgeImageOpenFailed'; message: string }
   /** 「本轮改动」/ 修改类工具行：用 VS Code diff 打开（优先持久化全文快照 → DSH turn 快照 → git HEAD） */
   | {
       type: 'bridgeOpenDiff';
@@ -372,6 +375,20 @@ if (iframeEl) {
         ok: d.ok === true,
         ...(typeof d.reason === 'string' ? { reason: d.reason } : {}),
       });
+      return;
+    }
+    // 对话图片：桥接把 blob/data URL 读成 data URL 上送 → 扩展在 VS Code 图片预览里打开
+    if (d && d.kind === 'openImage' && typeof d.dataUrl === 'string') {
+      vscode.postMessage({
+        type: 'bridgeOpenImage',
+        dataUrl: d.dataUrl,
+        ...(typeof d.name === 'string' ? { name: d.name } : {}),
+        ...(typeof d.alt === 'string' ? { alt: d.alt } : {}),
+      });
+      return;
+    }
+    if (d && d.kind === 'imageOpenFailed' && typeof d.message === 'string') {
+      vscode.postMessage({ type: 'bridgeImageOpenFailed', message: d.message });
       return;
     }
     // 打开外链：转发给扩展 → vscode.env.openExternal
