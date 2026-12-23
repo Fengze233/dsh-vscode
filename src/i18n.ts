@@ -24,6 +24,7 @@ const messages = {
     'panel.connectExternal': 'Connect External Instance',
     // VS Code diff 编辑器标题（「本轮改动」卡片：基线 git HEAD）
     'diff.title': '{name} (DSH changes)',
+    'image.openFailed': 'Could not open image: {message}',
     // 需要登录引导页（DSH ≥0.1.2 浏览器鉴权，非扩展启动的服务）
     'panel.authTitle': 'DSH requires browser sign-in',
     'panel.authExplain':
@@ -161,6 +162,7 @@ const messages = {
     'panel.connectExternal': '连接外部实例',
     // VS Code diff 编辑器标题（「本轮改动」卡片：基线 git HEAD）
     'diff.title': '{name}（DSH 改动）',
+    'image.openFailed': '无法打开图片：{message}',
     // 需要登录引导页（DSH ≥0.1.2 浏览器鉴权，非扩展启动的服务）
     'panel.authTitle': 'DSH 需要浏览器登录',
     'panel.authExplain':
