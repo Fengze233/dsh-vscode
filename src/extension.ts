@@ -3,7 +3,7 @@ import * as vscode from 'vscode';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { readFileSync } from 'node:fs';
-import { createSecretStore } from './service/secretStore';
+import { createSecretStore, remoteSessionScope } from './service/secretStore';
 import { initI18n, t } from './i18n';
 import { readConfig, buildChildEnv, type DshConfig } from './config';
 import { probeServiceDetail } from './service/detect';
@@ -409,7 +409,8 @@ export function activate(context: vscode.ExtensionContext): void {
   let launchGraceUsed = false;
   const panels: DshPanelProvider[] = [];
 
-  const sessionStore = createSecretStore(context.secrets, context.globalState);
+  const scope = vscode.env.remoteName ? remoteSessionScope(context.globalStorageUri?.fsPath) : undefined;
+  const sessionStore = createSecretStore(context.secrets, context.globalState, scope);
 
   /** 当前服务 authority（host:port；会话 cookie 与代理 Host 重写都以它为准） */
   function serviceAuthority(): string {
