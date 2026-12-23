@@ -730,6 +730,7 @@ window.__ModuleLoader__.load({
         }
         if (typeof d.sessionId === "string" && Number.isInteger(d.seq) && Array.isArray(d.indices)) {
           noteSnapshotIndices(d.sessionId, d.seq, d.indices);
+          wakeSnapshotStateWaiters(d.sessionId, d.seq);
         }
         return;
       }
@@ -940,6 +941,8 @@ window.__ModuleLoader__.load({
     // 不再向 DSH Host 请求 /api/changes.diff（Host 按需计算 diff，往返通常要几百毫秒）。
     const snapshotKnown = new Set();
     const snapshotQueryTimers = new Map();
+    // "sessionId:seq" → Set<finish>：等扩展回执「这一轮哪些文件已有快照」后再决定抓不抓 diff
+    const snapshotStateWaiters = new Map();
     let snapshotQueryCounter = 0;
 
     function snapshotKey(sessionId, seq, index) {
@@ -958,24 +961,62 @@ window.__ModuleLoader__.load({
       return ref !== null && ref !== undefined && snapshotKnown.has(snapshotKey(ref.sessionId, ref.seq, ref.index));
     }
 
-    /** 问扩展：这一轮哪些文件下标已经有持久化全文快照（异步、失败无害：点击时退回慢路径） */
-    function querySnapshotState(sessionId, seq, fileCount) {
-      if (typeof sessionId !== "string" || sessionId === "" || !Number.isInteger(seq)) return;
-      const requestId = "snapq-" + (++snapshotQueryCounter) + "-" + Date.now();
-      const timer = setTimeout(() => snapshotQueryTimers.delete(requestId), 3000);
-      snapshotQueryTimers.set(requestId, timer);
-      try {
-        parent.postMessage({
-          kind: "snapshotStateQuery",
-          requestId,
-          sessionId,
-          seq,
-          ...(Number.isInteger(fileCount) && fileCount > 0 ? { fileCount } : {}),
-        }, "*");
-      } catch {
-        clearTimeout(timer);
-        snapshotQueryTimers.delete(requestId);
+    /** 扩展回执到了：唤醒等这个 (sessionId, seq) 的查询方（先 noteSnapshotIndices 再唤醒） */
+    function wakeSnapshotStateWaiters(sessionId, seq) {
+      const set = snapshotStateWaiters.get(sessionId + ":" + seq);
+      if (set === undefined) return;
+      snapshotStateWaiters.delete(sessionId + ":" + seq);
+      for (const wake of [...set]) {
+        try { wake(); } catch { /* 忽略 */ }
       }
+    }
+
+    /**
+     * 问扩展：这一轮哪些文件下标已经有持久化全文快照。
+     * 返回的 Promise 在收到回执或 3 秒超时后 resolve（失败无害：调用方按旧行为走慢路径）。
+     */
+    function querySnapshotState(sessionId, seq, fileCount) {
+      if (typeof sessionId !== "string" || sessionId === "" || !Number.isInteger(seq)) return Promise.resolve();
+      return new Promise((resolve) => {
+        const requestId = "snapq-" + (++snapshotQueryCounter) + "-" + Date.now();
+        const waiterKey = sessionId + ":" + seq;
+        let settled = false;
+        let timer;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const set = snapshotStateWaiters.get(waiterKey);
+          if (set !== undefined) {
+            set.delete(finish);
+            if (set.size === 0) snapshotStateWaiters.delete(waiterKey);
+          }
+          resolve();
+        };
+        let set = snapshotStateWaiters.get(waiterKey);
+        if (set === undefined) {
+          set = new Set();
+          snapshotStateWaiters.set(waiterKey, set);
+        }
+        set.add(finish);
+        timer = setTimeout(() => {
+          snapshotQueryTimers.delete(requestId);
+          finish();
+        }, 3000);
+        snapshotQueryTimers.set(requestId, timer);
+        try {
+          parent.postMessage({
+            kind: "snapshotStateQuery",
+            requestId,
+            sessionId,
+            seq,
+            ...(Number.isInteger(fileCount) && fileCount > 0 ? { fileCount } : {}),
+          }, "*");
+        } catch {
+          snapshotQueryTimers.delete(requestId);
+          finish();
+        }
+      });
     }
 
     /** 只认 GET api/changes.summary?sessionId=…&seq=…，返回缓存键与坐标 */
@@ -1061,6 +1102,8 @@ window.__ModuleLoader__.load({
         for (let index = 0; index < limit; index += 1) {
           const file = summary.files[index];
           if (file === null || typeof file !== "object" || typeof file.path !== "string") continue;
+          // 扩展已确认这个文件已有持久化全文快照：不必再向 Host 请求 diff（避免 Reload 后重抓整段历史）
+          if (snapshotKnown.has(snapshotKey(sessionId, seq, index))) continue;
           const diff = await fetchChangesDiff(sessionId, seq, index);
           if (diff === null) continue; // 二进制 / 过大 / 取不到：不收藏
           let lines = 0;
@@ -1215,10 +1258,10 @@ window.__ModuleLoader__.load({
                 if (summary.sessionId !== "") lastSeenSessionId = summary.sessionId;
                 cacheSummaryPut(summary.key, value);
                 rememberChangesSummary(summary.sessionId, summary.seq, value);
-                // 问扩展这一轮是否已有快照（重开页面/重启后点击也能走快路径）
-                querySnapshotState(summary.sessionId, summary.seq, Array.isArray(value.files) ? value.files.length : 0);
-                // 回合刚结束、Host 快照还在：立刻抓齐本轮全文快照交给扩展持久化（之后还原/提交/重启都还能看）
-                void captureTurnSnapshot(summary.sessionId, summary.seq, value);
+                // 问扩展这一轮是否已有快照（重开页面/重启后点击也能走快路径）；
+                // 先等回执再决定抓不抓 diff：Reload 恢复旧会话时旧快照已存在，避免把整段历史再向 Host 重抓一遍
+                void querySnapshotState(summary.sessionId, summary.seq, Array.isArray(value.files) ? value.files.length : 0)
+                  .then(() => captureTurnSnapshot(summary.sessionId, summary.seq, value));
               }
             }).catch(() => {});
           } else {

@@ -1427,3 +1427,44 @@ test('桥接上报当前显示会话（activeSession），扩展据此持久化�
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('快照采集：扩展已确认存在的文件跳过 /api/changes.diff（Reload 重放历史 summary 不重抓旧快照）', async () => {
+  const SUMMARY = {
+    turn: 5, cwd: '/ws', total: 2, added: 2, deleted: 1,
+    files: [
+      { path: 'src/a.ts', display: 'src/a.ts', added: 1, deleted: 1 },
+      { path: 'src/b.ts', display: 'src/b.ts', added: 1, deleted: 0 },
+    ],
+  };
+  const DIFF_B = {
+    kind: 'text', path: 'src/b.ts', display: 'src/b.ts', before: true, after: true, coarse: false,
+    hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 2, lines: [' a', '+b'] }],
+  };
+  const diffUrls: string[] = [];
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      const url = String(input);
+      if (url.includes('/api/changes.summary')) return jsonResponse(SUMMARY);
+      if (url.includes('/api/changes.diff')) {
+        diffUrls.push(url);
+        if (url.includes('index=1')) return jsonResponse(DIFF_B);
+        return jsonResponse({}, 404);
+      }
+      return jsonResponse({}, 404);
+    },
+    snapshotIndices: () => [0],
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    await b.window.fetch('http://127.0.0.1:3080/api/changes.summary?sessionId=s1&seq=7');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(diffUrls.length, 1, '只应对没有快照的文件请求 diff：' + JSON.stringify(diffUrls));
+    assert.ok(diffUrls[0].includes('index=1'), '应跳过已有快照的 index=0');
+    const snaps = b.parentMessages.filter((m: any) => m.kind === 'snapshotTurn');
+    assert.equal(snaps.length, 1);
+    assert.deepEqual((plain(snaps[0].files) as any[]).map((f) => f.index), [1]);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
