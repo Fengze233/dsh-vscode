@@ -502,6 +502,17 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         const info = await describeNestedGitRepo(p);
         return info === null ? null : { head: info.head, subject: info.subject };
       },
+      // 对话里的文件夹路径：工作区内 → 在 VS Code 资源管理器里定位；工作区外 → 用系统文件管理器打开
+      openDirectory: async (p) => {
+        const uri = vscode.Uri.file(p);
+        const folder = vscode.workspace.getWorkspaceFolder?.(uri);
+        if (folder !== undefined) {
+          await vscode.commands.executeCommand('revealInExplorer', uri);
+          return;
+        }
+        const opened = await vscode.env.openExternal(uri);
+        if (opened === false) await vscode.commands.executeCommand('revealInExplorer', uri);
+      },
       readFileText: async (p) => {
         try {
           const buf = await nodeFs.readFile(p);
