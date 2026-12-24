@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### 面板与编辑器
+
+- **点击对话里的文件夹路径不再报错**：之前文件夹链接也被当成文件/差异目标，只弹「Cannot open a directory as a file or diff」警告。现在 `bridgeOpenFile` 遇到目录时：工作区内用 `revealInExplorer` 在 VS Code 资源管理器里定位，工作区外用系统文件管理器打开（`openExternal`）；改动卡片里指向嵌套 git 仓库的目录条目仍保留原有的提交提示。
+
 ## [0.5.5] - 2026-12-21
 
 ### 面板与编辑器
