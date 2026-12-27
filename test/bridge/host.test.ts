@@ -827,3 +827,31 @@ test('bridgeOpenDiff / bridgeOpenFile：普通目录给出目录提示，不尝�
   assert.ok(warnings[1].includes('directory'), `应提示是目录，实际：${warnings[1]}`);
 });
 
+test('bridgeOpenFile：目标是目录且有 openDirectory 时在 VS Code 资源管理器打开而不是报错；bridgeOpenDiff 仍只提示目录', async () => {
+  const warnings: string[] = [];
+  const openedDir: string[] = [];
+  const openedDoc: unknown[] = [];
+  const base = {
+    openExternal: async () => true,
+    openTextDocument: async (p: unknown) => { openedDoc.push(p); },
+    showWarning: (m: string) => { warnings.push(m); },
+    isDirectory: async () => true,
+    openDirectory: async (p: string) => { openedDir.push(p); },
+  };
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: join(WS, 'icons'), cwd: WS }, base);
+  assert.equal(openedDir.length, 1, '应把目录交给 openDirectory 打开');
+  assert.equal(openedDir[0], join(WS, 'icons'));
+  assert.equal(openedDoc.length, 0, '不应尝试把目录当文本文件打开');
+  assert.equal(warnings.length, 0, '不应再弹不能打开目录的警告');
+
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: join(WS, 'sub'), cwd: WS }, {
+    ...base,
+    openDiff: async () => { openedDoc.push('diff'); },
+    describeGitRepo: async () => null,
+  });
+  assert.equal(openedDir.length, 1, '改动卡片的目录条目不应触发打开目录');
+  assert.equal(openedDoc.length, 0);
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].includes('directory'), `改动卡片仍应提示目录，实际：${warnings[0]}`);
+});
+

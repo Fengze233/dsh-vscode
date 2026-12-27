@@ -190,6 +190,8 @@ export interface BridgeMessageDeps {
   isDirectory?: (path: string) => Thenable<boolean>;
   /** 目录本身是 git 工作区根（嵌套仓库/子模块 gitlink）时返回最近提交摘要；否则 null */
   describeGitRepo?: (path: string) => Thenable<{ head: string; subject: string } | null>;
+  /** 在 VS Code 资源管理器中显示/打开一个目录（点击对话里的文件夹路径；缺省时退回目录提示） */
+  openDirectory?: (path: string) => Thenable<void>;
   /** 「本轮改动」清单缓存读取（扩展宿主持久化）——v0.6.0 历史保留用；缺省则回放不了 */
   loadCachedSummary?: (key: string) => Thenable<unknown | undefined>;
   /** 「本轮改动」清单缓存写入（扩展宿主持久化）—— 同上 */
@@ -580,7 +582,16 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
         dir = false;
       }
       if (dir) {
-        await warnDirectoryTarget(r.path, deps);
+        // 对话里的文件夹路径：不是文件，别报「cannot open as file」——在资源管理器里显示/打开该目录
+        if (deps.openDirectory !== undefined) {
+          try {
+            await deps.openDirectory(r.path);
+          } catch (err) {
+            deps.showWarning(`无法打开文件夹：${r.path}（${errSummary(err)}）`);
+          }
+        } else {
+          await warnDirectoryTarget(r.path, deps);
+        }
         return;
       }
     }
