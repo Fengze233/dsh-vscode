@@ -4,6 +4,8 @@
 
 - **DSH 改动 diff 新增「打开当前文件」**：全文快照 diff 的两侧都是虚拟文档，VS Code 内置的「打开文件」无法定位真实路径。现在 DSH 打开的 diff 编辑器标题栏会多一个按钮（命令面板中为 `DSH: 打开当前文件`），点击后在普通编辑器打开该改动对应的磁盘真实文件（跟随当前磁盘内容，不是快照）。普通 `dsh-diff` 之外的 diff 不显示该按钮。
 - **对话里的图片可在 VS Code 中打开**：以前点对话中的图片只在 DSH iframe 内弹原图 lightbox，面板较小时看不清。现在桥接拦截两类图片按钮的点击——附件/历史消息的缩略图（`MessageImage`），以及 Markdown 正文中的图片（含助手回复里的截图，`LoadedMarkdownImage` 的 `imageButton`）——在 iframe 内把图片（`blob:`/`data:`/URL）读成 data URL 发给扩展；扩展按内容哈希写入 `globalStorage/images/` 并用 VS Code 的图片预览打开（`vscode.open`，可缩放、可拉大窗口）。普通浏览器/未握手时保持 DSH 原生 lightbox。
+- **Reload Window 后自动回到上次的对话**：此前重载后新面板又会请求工作区绑定（`uiWorkspace.openWorkspace` 打开/复用空白会话），把当前对话顶掉；同时 DSH 自己的会话恢复依赖 `localStorage`（`dsh.sessions.current`），而 iframe 用的本地代理 origin（随机端口）每次重载都会变，记住的会话也随之丢失。现在桥接把当前显示的会话 id（`uiWorkspace.selection`）变化上报给扩展，扩展按 VS Code 工作区根把最近活跃会话存进 `globalState`；Reload 后随后续页面加载把该 id 随 `hello` 下发，桥接跳过工作区空白会话绑定，等 DSH 列表与自身启动恢复就绪后调用 `uiWorkspace.openSession(id)` 切回上次会话。新开的编辑区标签页、首次使用（无保存会话）以及旧版 DSH 没有该接口时保持原有行为；找不到的会话会被跳过并回退上报当前会话。
+- **恢复会话时不再重抓旧快照（消除自动恢复后的忙光标）**：summary 成功响应后先等扩展的 `snapshotStateAck` 回执，已确认存在的快照文件直接跳过 `/api/changes.diff`；`saveTurn` 对内容完全相同的重复保存变为幂等 no-op（不重写 `index.json`、不遍历 blob），避免 Reload 后自动打开长对话时把几十轮旧快照重新抓取/写盘导致 5–6 秒的忙光标。
 
 ## [0.5.5] - 2026-12-21
 
