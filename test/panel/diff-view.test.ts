@@ -14,18 +14,22 @@ interface RecordedProvider {
 function instrument(): {
   providers: RecordedProvider[];
   calls: unknown[][];
+  opened: unknown[][];
   disposeCount: () => number;
   restore: () => void;
 } {
   const providers: RecordedProvider[] = [];
   const calls: unknown[][] = [];
+  const opened: unknown[][] = [];
   let disposes = 0;
   const ws = vscode.workspace as unknown as {
     registerTextDocumentContentProvider: (scheme: string, provider: RecordedProvider['provider']) => { dispose: () => void };
   };
   const cmds = vscode.commands as unknown as { executeCommand: (...args: unknown[]) => Promise<unknown> };
+  const win = vscode.window as unknown as { showTextDocument: (...args: unknown[]) => Promise<unknown> };
   const originalRegister = ws.registerTextDocumentContentProvider;
   const originalExecute = cmds.executeCommand;
+  const originalShow = win.showTextDocument;
   ws.registerTextDocumentContentProvider = (scheme, provider) => {
     providers.push({ scheme, provider });
     return { dispose: () => { disposes += 1; } };
@@ -33,13 +37,18 @@ function instrument(): {
   cmds.executeCommand = async (...args: unknown[]) => {
     calls.push(args);
   };
+  win.showTextDocument = async (...args: unknown[]) => {
+    opened.push(args);
+  };
   return {
     providers,
     calls,
+    opened,
     disposeCount: () => disposes,
     restore: () => {
       ws.registerTextDocumentContentProvider = originalRegister;
       cmds.executeCommand = originalExecute;
+      win.showTextDocument = originalShow;
     },
   };
 }
@@ -89,6 +98,56 @@ test('openDiff：基线文档超过 20 份后丢弃最早的（diff 打开后不
     assert.equal(provider.provideTextDocumentContent(last), 'before-20', '最新一份基线仍在');
     viewer.dispose();
   } finally {
+    captured.restore();
+  }
+});
+
+test('openSource：通过标题栏资源 URI 从虚拟快照 diff 跳回磁盘真实文件', async () => {
+  const captured = instrument();
+  try {
+    const viewer = new DiffViewer();
+    await viewer.openDiff({ path: '/work/a.ts', before: 'old\n', after: 'new\n', title: 'a.ts (DSH changes)' });
+    const [, , afterUri] = captured.calls[0] as [string, unknown, unknown];
+    assert.equal((afterUri as { scheme?: string }).scheme, 'dsh-diff', '全文快照时改后侧也是虚拟文档');
+    const ok = await viewer.openSource(afterUri as vscode.Uri);
+    assert.equal(ok, true);
+    assert.equal(captured.opened.length, 1, '应打开真实文件');
+    const [doc, options] = captured.opened[0] as [{ fsPath?: string }, { preview?: boolean } | undefined];
+    assert.equal(doc.fsPath, '/work/a.ts');
+    assert.deepEqual(options, { preview: false });
+    viewer.dispose();
+  } finally {
+    captured.restore();
+  }
+});
+
+test('openSource：命令面板无参数时从当前 diff 标签页取真实路径（含右侧为真实文件的 git 回退）', async () => {
+  const captured = instrument();
+  const win = vscode.window as unknown as { tabGroups?: unknown };
+  const originalGroups = win.tabGroups;
+  try {
+    const viewer = new DiffViewer();
+    // 1) 两侧都是 dsh-diff 虚拟文档（全文快照）
+    await viewer.openDiff({ path: '/work/snap.ts', before: 'a\n', after: 'b\n', title: 'snap.ts' });
+    const [, beforeSnap, afterSnap] = captured.calls[0] as [string, unknown, unknown];
+    win.tabGroups = { activeTabGroup: { activeTab: { input: { original: beforeSnap, modified: afterSnap } } } };
+    assert.equal(await viewer.openSource(), true);
+    assert.equal((captured.opened[0][0] as { fsPath?: string }).fsPath, '/work/snap.ts');
+
+    // 2) 无全文快照 → 改后侧直接用磁盘文件（vscode.Uri.file）
+    await viewer.openDiff({ path: '/work/disk.ts', before: 'old\n', title: 'disk.ts' });
+    const [, beforeDisk, diskUri] = captured.calls[1] as [string, unknown, unknown];
+    win.tabGroups = { activeTabGroup: { activeTab: { input: { original: beforeDisk, modified: diskUri } } } };
+    assert.equal(await viewer.openSource(), true);
+    assert.equal((captured.opened[1][0] as { fsPath?: string }).fsPath, '/work/disk.ts');
+
+    // 3) 普通 diff（没有 dsh-diff 虚拟文档）不会误判
+    win.tabGroups = { activeTabGroup: { activeTab: { input: { original: { fsPath: '/work/x.orig' }, modified: { fsPath: '/work/x.new' } } } } };
+    assert.equal(await viewer.openSource(), false);
+    assert.equal(captured.opened.length, 2);
+    viewer.dispose();
+  } finally {
+    win.tabGroups = originalGroups;
     captured.restore();
   }
 });
