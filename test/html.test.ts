@@ -348,3 +348,12 @@ test('readyPage 为 DSH iframe 焦点环提供浮层、主题色描边与 iframe
   assert.ok(html.includes('setFrameFocus(d.focused)'), '应按上报切换焦点环');
   assert.ok(html.includes("iframeEl.onload = () => setFrameFocus(false)"), 'iframe 重载后应复位焦点环');
 });
+
+test('readyPage 把 iframe 的对话图片消息转发给扩展宿主（openImage / imageOpenFailed）', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  assert.ok(html.includes("kind === 'openImage'"), '应接收对话图片 data URL');
+  assert.ok(html.includes("type: 'bridgeOpenImage'"), '应转发 bridgeOpenImage');
+  assert.ok(html.includes('dataUrl: d.dataUrl'), '应携带 data URL');
+  assert.ok(html.includes("kind === 'imageOpenFailed'"), '应接收图片读取失败');
+  assert.ok(html.includes("type: 'bridgeImageOpenFailed'"), '应转发失败消息');
+});

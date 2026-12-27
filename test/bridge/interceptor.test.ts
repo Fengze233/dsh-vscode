@@ -1360,3 +1360,72 @@ test('焦点环：DSH 页面获得/失去焦点时向父页面发 iframeFocus（
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('对话图片点击：拦截 MessageImage 按钮、读取 blob 字节并以 data URL 发给扩展（不改走 iframe 内 lightbox）', async () => {
+  const pngBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const fetched: string[] = [];
+  const b = loadBridge({
+    fetch: async (input: unknown) => {
+      fetched.push(String(input));
+      if (String(input).startsWith('blob:')) {
+        return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      return jsonResponse({});
+    },
+  });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const img = {
+      currentSrc: 'blob:http://127.0.0.1:3080/abc',
+      src: 'blob:http://127.0.0.1:3080/abc',
+      getAttribute: (n: string) => (n === 'alt' ? 'screenshot.png' : null),
+    };
+    const button = {
+      getAttribute: (n: string) => (n === 'data-variant' ? 'single' : n === 'aria-label' ? 'Open screenshot.png' : null),
+      querySelector: (sel: string) => (sel === 'img' ? img : null),
+    };
+    const target = { closest: (sel: string) => (sel.includes('button[data-variant]') ? button : null) };
+    let prevented = 0;
+    let stopped = 0;
+    b.emitDoc('click', { target, preventDefault() { prevented += 1; }, stopPropagation() { stopped += 1; } });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(prevented, 1, '应阻止 DSH 自己的 lightbox 打开');
+    assert.equal(stopped, 1);
+    assert.equal(fetched.includes('blob:http://127.0.0.1:3080/abc'), true, '应在 iframe 内 fetch blob URL');
+    const msgs = b.parentMessages.filter((m: any) => m.kind === 'openImage');
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].alt, 'screenshot.png');
+    assert.match(msgs[0].dataUrl, /^data:image\/png;base64,/);
+    const bytes = Buffer.from(msgs[0].dataUrl.split(',')[1], 'base64');
+    assert.deepEqual([...bytes], [...pngBytes]);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('对话 Markdown 图片点击：imageButton 同样发给扩展在 VS Code 打开（不弹 iframe lightbox）', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse({}) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const dataUrl = 'data:image/png;base64,iVBORw0KGgo=';
+    const img = { currentSrc: dataUrl, src: dataUrl, getAttribute: (n: string) => (n === 'alt' ? 'CUA 截图' : null) };
+    const button = {
+      className: 'imageButton_abc123',
+      getAttribute: () => null,
+      querySelector: (sel: string) => (sel === 'img' ? img : null),
+    };
+    const target = { closest: (sel: string) => (sel.includes('imageButton') ? button : null) };
+    let prevented = 0;
+    b.emitDoc('click', { target, preventDefault() { prevented += 1; }, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(prevented, 1, '应阻止 DSH 自己的 lightbox 打开');
+    const msgs = b.parentMessages.filter((m: any) => m.kind === 'openImage');
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].dataUrl, dataUrl);
+    assert.equal(msgs[0].alt, 'CUA 截图');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});

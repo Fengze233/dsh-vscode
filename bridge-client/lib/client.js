@@ -525,6 +525,47 @@ window.__ModuleLoader__.load({
       return readConversationSession(target) || resolveCurrentSessionId(dshCtx, lastSeenSessionId) || "";
     }
 
+    /**
+     * 对话图片：把 <img> 的 src（历史图片是 blob: URL，上传预览也可能是 blob:/data: URL）
+     * 读成 data URL 发给父页面，由扩展写到磁盘并在 VS Code 图片预览里打开。
+     * blob: 只有 iframe 自己读得到（扩展宿主拿不到浏览器 blob），所以必须在这里 fetch。
+     */
+    async function postImageToVscode(img, button) {
+      let alt = "";
+      try {
+        alt = (img.getAttribute && img.getAttribute("alt")) || (button && button.getAttribute && button.getAttribute("aria-label")) || "";
+      } catch {
+        alt = "";
+      }
+      try {
+        const raw = img.currentSrc || img.src || (img.getAttribute ? img.getAttribute("src") : "") || "";
+        if (typeof raw !== "string" || raw === "") throw new Error("image src unavailable");
+        let dataUrl = raw;
+        if (!raw.startsWith("data:")) {
+          // 用 window.fetch：它已被拦截器包装，会放行非 prompt RPC 的 URL；测试桩也挂在 window.fetch 上
+          const res = await window.fetch(raw, { credentials: "include" });
+          if (!res || !res.ok) throw new Error("HTTP " + (res ? res.status : "error"));
+          const blob = await res.blob();
+          dataUrl = await blobToDataUrl(blob);
+        }
+        parent.postMessage({ kind: "openImage", dataUrl, alt: String(alt || "") }, "*");
+      } catch (err) {
+        parent.postMessage({ kind: "imageOpenFailed", message: String(err && err.message ? err.message : err) }, "*");
+      }
+    }
+
+    /** Blob → data URL（用 arrayBuffer + btoa：Node 测试沙箱没有 FileReader） */
+    async function blobToDataUrl(blob) {
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < buf.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
+      }
+      const mime = (blob && typeof blob.type === "string" && blob.type) || "application/octet-stream";
+      return "data:" + mime + ";base64," + btoa(binary);
+    }
+
     /** 点击目标所在的会话轮次（DSH ChatNodeSeat 上的 data-chat-turn，或 turn tail 的 data-turn-tail）；取不到返回 undefined */
     function readChatTurn(target) {
       try {
@@ -569,6 +610,27 @@ window.__ModuleLoader__.load({
             // 未列入白名单的显式协议：禁止 iframe 导航，避免整片空白
             e.preventDefault();
             e.stopPropagation();
+            return;
+          }
+        }
+        // 对话里的图片有两类按钮：
+        //  1) 附件 / 历史消息图片：MessageImage 缩略图按钮（button[data-variant="single|tile|thumbnail"]）；
+        //  2) Markdown 正文里的图片（含助手回复里的截图）：button[class*="imageButton"]（DSH render.tsx 的 LoadedMarkdownImage）。
+        // 两类点击都会在 iframe 内打开 ImageLightbox 最大化；但 iframe 被面板锁得很小时看不清。
+        // 改为读出图片字节转成 data URL 发给扩展，在 VS Code 里用图片预览打开（大图、可缩放）。
+        const imageBtn = target.closest("button[data-variant], button[class*='imageButton']");
+        if (imageBtn !== null && imageBtn !== undefined) {
+          const variant = typeof imageBtn.getAttribute === "function" ? imageBtn.getAttribute("data-variant") : "";
+          const cls = typeof imageBtn.className === "string"
+            ? imageBtn.className
+            : (typeof imageBtn.getAttribute === "function" ? (imageBtn.getAttribute("class") || "") : "");
+          const isMessageImage = variant === "single" || variant === "tile" || variant === "thumbnail";
+          const isMarkdownImage = cls.includes("imageButton");
+          const img = typeof imageBtn.querySelector === "function" ? imageBtn.querySelector("img") : null;
+          if ((isMessageImage || isMarkdownImage) && img !== null && img !== undefined) {
+            e.preventDefault();
+            e.stopPropagation();
+            void postImageToVscode(img, imageBtn);
             return;
           }
         }

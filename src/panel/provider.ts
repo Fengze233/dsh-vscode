@@ -63,6 +63,10 @@ export interface PanelProviderUiOpts {
    * before 是基线文本（git HEAD，新增文件为空串）；缺省时回退为直接打开文件。
    */
   openDiff?: (args: { path: string; before: string; after?: string; title: string }) => Thenable<void>;
+  /** 打开对话中的图片：dataUrl 由桥接在 iframe 内把 blob/data 图片转出，扩展写入缓存并在 VS Code 图片预览里打开 */
+  openImage?: (args: { dataUrl: string; name?: string; alt?: string }) => Thenable<boolean>;
+  /** 打开/读取对话图片失败时给用户提示（可选） */
+  onImageOpenFailed?: (message: string) => void;
   /**
    * 「本轮改动」清单缓存（扩展宿主持久化）：DSH 重启后 Host 不再提供 summary，
    * 用这里缓存的清单回放，会话历史里的改动卡片才能保留（v0.6.0）。
@@ -429,6 +433,24 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeSnapshotStateQuery':
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
         void handleBridgeMessage(msg, this.bridgeDeps());
+        break;
+      case 'bridgeImageOpenFailed':
+        // 桥接在 iframe 内读取图片（blob/data URL）失败：给出可见提示
+        this.ui.onImageOpenFailed?.(msg.message);
+        break;
+      case 'bridgeOpenImage':
+        // 对话图片：桥接已把图片读成 data URL，这里交给扩展宿主写入缓存并用 VS Code 图片预览打开
+        if (this.ui.openImage !== undefined) {
+          void Promise.resolve(this.ui.openImage({
+            dataUrl: msg.dataUrl,
+            ...(typeof msg.name === 'string' ? { name: msg.name } : {}),
+            ...(typeof msg.alt === 'string' ? { alt: msg.alt } : {}),
+          })).then((ok) => {
+            if (!ok) this.ui.onImageOpenFailed?.('invalid image data');
+          }).catch((err: unknown) => {
+            this.ui.onImageOpenFailed?.(err instanceof Error ? err.message : String(err));
+          });
+        }
         break;
       case 'bridgeAck':
         // 握手回执：通知注入的回调（Task 7 据此评估桥接状态；version 供日志确认桥接代码版本）

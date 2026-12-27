@@ -3,6 +3,7 @@
 ### 面板与编辑器
 
 - **DSH 改动 diff 新增「打开当前文件」**：全文快照 diff 的两侧都是虚拟文档，VS Code 内置的「打开文件」无法定位真实路径。现在 DSH 打开的 diff 编辑器标题栏会多一个按钮（命令面板中为 `DSH: 打开当前文件`），点击后在普通编辑器打开该改动对应的磁盘真实文件（跟随当前磁盘内容，不是快照）。普通 `dsh-diff` 之外的 diff 不显示该按钮。
+- **对话里的图片可在 VS Code 中打开**：以前点对话中的图片只在 DSH iframe 内弹原图 lightbox，面板较小时看不清。现在桥接拦截两类图片按钮的点击——附件/历史消息的缩略图（`MessageImage`），以及 Markdown 正文中的图片（含助手回复里的截图，`LoadedMarkdownImage` 的 `imageButton`）——在 iframe 内把图片（`blob:`/`data:`/URL）读成 data URL 发给扩展；扩展按内容哈希写入 `globalStorage/images/` 并用 VS Code 的图片预览打开（`vscode.open`，可缩放、可拉大窗口）。普通浏览器/未握手时保持 DSH 原生 lightbox。
 
 ## [0.5.5] - 2026-12-21
 
