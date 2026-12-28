@@ -613,12 +613,13 @@ window.__ModuleLoader__.load({
             return;
           }
         }
-        // 对话里的图片有两类按钮：
+        // 对话 / 输入框里的图片有三类按钮：
         //  1) 附件 / 历史消息图片：MessageImage 缩略图按钮（button[data-variant="single|tile|thumbnail"]）；
-        //  2) Markdown 正文里的图片（含助手回复里的截图）：button[class*="imageButton"]（DSH render.tsx 的 LoadedMarkdownImage）。
-        // 两类点击都会在 iframe 内打开 ImageLightbox 最大化；但 iframe 被面板锁得很小时看不清。
+        //  2) Markdown 正文里的图片（含助手回复里的截图）：button[class*="imageButton"]（DSH render.tsx 的 LoadedMarkdownImage）；
+        //  3) 输入框里待发图片的缩略图：ComposerAttachments 的 button[class*="thumbnail"][title]（带 <img>；重试/拒绝按钮无 title，不拦）。
+        // 点击都会在 iframe 内打开 ImageLightbox 最大化；但 iframe 被面板锁得很小时看不清。
         // 改为读出图片字节转成 data URL 发给扩展，在 VS Code 里用图片预览打开（大图、可缩放）。
-        const imageBtn = target.closest("button[data-variant], button[class*='imageButton']");
+        const imageBtn = target.closest("button[data-variant], button[class*='imageButton'], button[class*='thumbnail'][title]");
         if (imageBtn !== null && imageBtn !== undefined) {
           const variant = typeof imageBtn.getAttribute === "function" ? imageBtn.getAttribute("data-variant") : "";
           const cls = typeof imageBtn.className === "string"
@@ -626,8 +627,9 @@ window.__ModuleLoader__.load({
             : (typeof imageBtn.getAttribute === "function" ? (imageBtn.getAttribute("class") || "") : "");
           const isMessageImage = variant === "single" || variant === "tile" || variant === "thumbnail";
           const isMarkdownImage = cls.includes("imageButton");
+          const isComposerThumbnail = cls.includes("thumbnail");
           const img = typeof imageBtn.querySelector === "function" ? imageBtn.querySelector("img") : null;
-          if ((isMessageImage || isMarkdownImage) && img !== null && img !== undefined) {
+          if ((isMessageImage || isMarkdownImage || isComposerThumbnail) && img !== null && img !== undefined) {
             e.preventDefault();
             e.stopPropagation();
             void postImageToVscode(img, imageBtn);

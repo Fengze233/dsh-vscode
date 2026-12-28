@@ -1537,3 +1537,29 @@ test('快照采集：扩展已确认存在的文件跳过 /api/changes.diff（Re
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+test('输入框待发图片缩略图点击：ComposerAttachments 的 thumbnail 按钮也在 VS Code 打开，不弹 iframe lightbox', async () => {
+  const b = loadBridge({ fetch: async () => jsonResponse({}) });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    const dataUrl = 'data:image/png;base64,iVBORw0KGgo=';
+    const img = { currentSrc: dataUrl, src: dataUrl, getAttribute: (n: string) => (n === 'alt' ? 'pasted.png' : null) };
+    const button = {
+      className: 'thumbnail_abc123',
+      getAttribute: (n: string) => (n === 'title' ? 'Open original' : null),
+      querySelector: (sel: string) => (sel === 'img' ? img : null),
+    };
+    const target = { closest: (sel: string) => (sel.includes('thumbnail') ? button : null) };
+    let prevented = 0;
+    b.emitDoc('click', { target, preventDefault() { prevented += 1; }, stopPropagation() {} });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(prevented, 1, '应阻止 DSH 自己的 lightbox 打开');
+    const msgs = b.parentMessages.filter((m: any) => m.kind === 'openImage');
+    assert.equal(msgs.length, 1);
+    assert.equal(msgs[0].dataUrl, dataUrl);
+    assert.equal(msgs[0].alt, 'pasted.png');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
