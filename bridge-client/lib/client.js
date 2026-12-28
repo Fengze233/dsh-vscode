@@ -490,8 +490,13 @@ window.__ModuleLoader__.load({
       parent.postMessage(build(filePath, sessionCwd, cwdMiss), "*");
     }
 
-    function postOpenFile(filePath, sessionId) {
-      postPathMessage(filePath, buildOpenFileMessage, sessionId);
+    function postOpenFile(filePath, sessionId, line) {
+      postPathMessage(filePath, (path, cwd, missReason) => {
+        const msg = buildOpenFileMessage(path, cwd, missReason);
+        // 文件入口带行号（如 modulejob.cpp:407）：扩展用 VS Code 打开文件后跳到该行
+        if (Number.isInteger(line) && line > 0) msg.line = line;
+        return msg;
+      }, sessionId);
     }
 
     function postOpenDiff(filePath, sessionId) {
@@ -639,8 +644,8 @@ window.__ModuleLoader__.load({
         // classList.contains('fileMention')，见 issue #22）。
         const btn = target.closest(FILE_ENTRY_SELECTOR);
         if (btn) {
-          const path = resolveFileEntryPath(btn);
-          if (path !== null && path !== "") {
+          const entry = resolveFileEntryTarget(btn);
+          if (entry !== null && entry.path !== "") {
             e.preventDefault();
             e.stopPropagation();
             // 工具行（write / edit / apply_patch）里的文件链接：打开 VS Code diff（基线 git HEAD），
@@ -650,8 +655,8 @@ window.__ModuleLoader__.load({
               ? toolRow.getAttribute("data-tool")
               : "";
             const messageSessionId = clickSessionId(target);
-            if (isFileMutationTool(toolName)) void openChangedEntry(path, readChatTurn(target), messageSessionId);
-            else postOpenFile(path, messageSessionId);
+            if (isFileMutationTool(toolName)) void openChangedEntry(entry.path, readChatTurn(target), messageSessionId);
+            else postOpenFile(entry.path, messageSessionId, entry.line);
             return;
           }
         }

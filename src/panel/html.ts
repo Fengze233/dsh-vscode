@@ -52,7 +52,7 @@ export type PanelMessage =
   | { type: 'copyUrl' }
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
-  | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
+  | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string; line?: number }
   /** 对话图片：桥接在 iframe 内读成 data URL 后上送，扩展写入缓存并用 VS Code 图片预览打开 */
   | { type: 'bridgeOpenImage'; dataUrl: string; name?: string; alt?: string }
   | { type: 'bridgeImageOpenFailed'; message: string }
@@ -409,6 +409,7 @@ if (iframeEl) {
         type: 'bridgeOpenFile', path: d.path,
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
+        ...(Number.isInteger(d.line) && d.line > 0 ? { line: d.line } : {}),
       });
       return;
     }

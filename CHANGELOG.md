@@ -7,6 +7,7 @@
 - **Reload Window 后自动回到上次的对话**：此前重载后新面板又会请求工作区绑定（`uiWorkspace.openWorkspace` 打开/复用空白会话），把当前对话顶掉；同时 DSH 自己的会话恢复依赖 `localStorage`（`dsh.sessions.current`），而 iframe 用的本地代理 origin（随机端口）每次重载都会变，记住的会话也随之丢失。现在桥接把当前显示的会话 id（`uiWorkspace.selection`）变化上报给扩展，扩展按 VS Code 工作区根把最近活跃会话存进 `globalState`；Reload 后随后续页面加载把该 id 随 `hello` 下发，桥接跳过工作区空白会话绑定，等 DSH 列表与自身启动恢复就绪后调用 `uiWorkspace.openSession(id)` 切回上次会话。新开的编辑区标签页、首次使用（无保存会话）以及旧版 DSH 没有该接口时保持原有行为；找不到的会话会被跳过并回退上报当前会话。
 - **恢复会话时不再重抓旧快照（消除自动恢复后的忙光标）**：summary 成功响应后先等扩展的 `snapshotStateAck` 回执，已确认存在的快照文件直接跳过 `/api/changes.diff`；`saveTurn` 对内容完全相同的重复保存变为幂等 no-op（不重写 `index.json`、不遍历 blob），避免 Reload 后自动打开长对话时把几十轮旧快照重新抓取/写盘导致 5–6 秒的忙光标。
 - **点击对话里的文件夹路径不再报错**：之前文件夹链接也被当成文件/差异目标，只弹「Cannot open a directory as a file or diff」警告。现在 `bridgeOpenFile` 遇到目录时：工作区内用 `revealInExplorer` 在 VS Code 资源管理器里定位，工作区外用系统文件管理器打开（`openExternal`）；改动卡片里指向嵌套 git 仓库的目录条目仍保留原有的提交提示。
+- **带行号的文件链接（`modulejob.cpp:407`）在 VS Code 里定位到指定行**：DSH 的 MarkdownFileLink 把路径放在 title、行号只体现在链接文字里。现在桥接的 `resolveFileEntryTarget` 从按钮文字/title 解析 `:行`、`:行:列`、`:行-行`、`#L行` 后缀，随 `openFile` 的 `line` 字段转发给扩展；扩展用 `showTextDocument` 把光标定位到该行（零基 `line-1`）。按文件名兜底查找时也保留行号；修改类工具行的 diff 行为不变。
 
 ### 可靠性与隐私
 

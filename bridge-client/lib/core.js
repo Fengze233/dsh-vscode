@@ -376,6 +376,68 @@ export function resolveFileEntryPath(btn) {
 }
 
 /**
+ * 与 DSH file-link.ts 的 parseFileLink 相同的行号后缀：
+ * `path:12` / `path:12:5`（列号忽略）/ `path:12-20`（行范围取起始行）/ `path#L12[-L20]`。
+ * 返回去掉行号后的 path 与起始行（1-based）；无合法后缀时 line 为 undefined。
+ */
+function splitFileLineSuffix(value) {
+  if (typeof value !== 'string' || value === '') return { path: value, line: undefined };
+  const pick = (match, start, rangeEnd) => {
+    const line = Number(start);
+    const end = rangeEnd === undefined ? line : Number(rangeEnd);
+    if (!Number.isSafeInteger(line) || !Number.isSafeInteger(end) || line < 1 || end < line) return null;
+    return { path: value.slice(0, -match[0].length), line };
+  };
+  const colon = /:(\d+)(?::\d+|-(\d+))?$/.exec(value);
+  if (colon !== null) {
+    const parsed = pick(colon, colon[1], colon[2]);
+    if (parsed !== null) return parsed;
+  }
+  const hash = /#L(\d+)(?:-L(\d+))?$/.exec(value);
+  if (hash !== null) {
+    const parsed = pick(hash, hash[1], hash[2]);
+    if (parsed !== null) return parsed;
+  }
+  return { path: value, line: undefined };
+}
+
+/** 链接文字（如 `modulejob.cpp:407` 去掉后缀后的 `modulejob.cpp`）是否指向同一个文件 */
+function sameFileLabel(label, path) {
+  if (typeof label !== 'string' || typeof path !== 'string' || label === '' || path === '') return false;
+  const norm = (s) => s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const a = norm(label);
+  const b = norm(path);
+  return a === b || b.endsWith('/' + a);
+}
+
+/**
+ * 点击文件入口按钮时要打开的「路径 + 可选行号」。
+ *
+ * DSH 的 MarkdownFileLink 把 file.path 放在 title（不带行号），而 `file:line` 的行号
+ * 只体现在链接文字里（如 `modulejob.cpp:407`，DSH 自己点击时会用 parseFileLink 跳行）。
+ * 所以先按 resolveFileEntryPath 取路径（可能已带 `:line` 后缀），若没有行号再从
+ * 按钮文字末尾解析，并确认文字前缀与路径指向同一文件（basename 相同或完整匹配）。
+ *
+ * @param btn 文件入口按钮（只需 resolveFileEntryPath 需要的接口 + textContent）
+ * @returns `{ path, line? }`；无法判断路径时返回 null
+ */
+export function resolveFileEntryTarget(btn) {
+  const raw = resolveFileEntryPath(btn);
+  if (raw === null) return null;
+  const fromRaw = splitFileLineSuffix(raw);
+  let path = fromRaw.path;
+  let line = fromRaw.line;
+  if (line === undefined && btn !== null && btn !== undefined && typeof btn.textContent === 'string') {
+    const fromText = splitFileLineSuffix(btn.textContent.trim());
+    if (fromText.line !== undefined && sameFileLabel(fromText.path, path)) {
+      line = fromText.line;
+    }
+  }
+  if (path === '') return null;
+  return line === undefined ? { path } : { path, line };
+}
+
+/**
  * 从「本轮改动」卡片（DSH 的 `ChangedFiles`，标题形如 “Edited N files”）的按钮解析文件路径。
  *
  * 背景（DSH 0.2.2-rc.5 产物实证）：该卡片的文件行与单文件卡头都是 `<button>`，点击由 DSH

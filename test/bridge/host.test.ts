@@ -855,3 +855,27 @@ test('bridgeOpenFile：目标是目录且有 openDirectory 时在 VS Code 资源
   assert.ok(warnings[0].includes('directory'), `改动卡片仍应提示目录，实际：${warnings[0]}`);
 });
 
+test('bridgeOpenFile：带 line 的文件链接把行号传给 openTextDocument（1-based），找不到原名时按名查找也保留行号', async () => {
+  const calls: Array<[unknown, number | undefined]> = [];
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: join(WS, 'src', 'modulejob.cpp'), cwd: WS, line: 407 }, {
+    openExternal: async () => true,
+    openTextDocument: async (p, line) => { calls.push([p, line]); },
+    showWarning: () => { throw new Error('不应警告'); },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], join(WS, 'src', 'modulejob.cpp'));
+  assert.equal(calls[0][1], 407);
+
+  const fallbackCalls: Array<[unknown, number | undefined]> = [];
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'modulejob.cpp', cwd: WS, line: 407 }, {
+    openExternal: async () => true,
+    showWarning: () => { throw new Error('不应警告'); },
+    workspaceRoot: WS,
+    exists: async () => false,
+    findFilesByName: async () => [{ fsPath: join(WS, 'sub', 'modulejob.cpp') }],
+    openTextDocument: async (p, line) => { fallbackCalls.push([p, line]); },
+  });
+  assert.equal(fallbackCalls.length, 1, '按名查找到文件后仍应带行号打开');
+  assert.equal(fallbackCalls[0][1], 407);
+});
+
