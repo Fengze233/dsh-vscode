@@ -22,6 +22,7 @@ import {
   buildReadTextAck,
   FILE_ENTRY_SELECTOR,
   resolveFileEntryPath,
+  resolveFileEntryTarget,
   resolveChangedFilePath,
   isFileMutationTool,
   resolveWorkspacePath,
@@ -437,4 +438,25 @@ test('buildWorkspaceBootstrapAck：统一回执形状，ok 只取严格布尔，
     kind: 'workspaceBootstrapAck', ok: false, reason: 'boom',
   });
   assert.deepEqual(buildWorkspaceBootstrapAck(false, ''), { kind: 'workspaceBootstrapAck', ok: false });
+});
+
+test('resolveFileEntryTarget：title 是不带行号的路径时从链接文字解析 file:line', () => {
+  // DSH 的 MarkdownFileLink：title=file.path（无行号），显示文字是 modulejob.cpp:407
+  assert.deepEqual(
+    resolveFileEntryTarget(fakeBtn({ title: 'C:\\proj\\src\\modulejob.cpp', text: 'modulejob.cpp:407' })),
+    { path: 'C:\\proj\\src\\modulejob.cpp', line: 407 },
+  );
+  // :line:column 取行号（列忽略）；行范围取起始行；#L12-L20 也算
+  assert.deepEqual(resolveFileEntryTarget(fakeBtn({ title: 'src/modulejob.cpp', text: 'modulejob.cpp:407:12' })), { path: 'src/modulejob.cpp', line: 407 });
+  assert.deepEqual(resolveFileEntryTarget(fakeBtn({ title: 'src/a.ts', text: 'src/a.ts:12-20' })), { path: 'src/a.ts', line: 12 });
+  assert.deepEqual(resolveFileEntryTarget(fakeBtn({ title: 'src/a.ts', text: 'src/a.ts#L12-L20' })), { path: 'src/a.ts', line: 12 });
+  // title 自身带 :line 也接受
+  assert.deepEqual(resolveFileEntryTarget(fakeBtn({ title: 'src/a.ts:33' })), { path: 'src/a.ts', line: 33 });
+});
+
+test('resolveFileEntryTarget：没有行号 / 文字指向别的文件 / 行号非法时只返回 path', () => {
+  assert.deepEqual(resolveFileEntryTarget(fakeBtn({ title: 'src/a.ts', text: 'a.ts' })), { path: 'src/a.ts' });
+  assert.deepEqual(resolveFileEntryTarget(fakeBtn({ title: 'src/a.ts', text: 'other.ts:9' })), { path: 'src/a.ts' });
+  assert.deepEqual(resolveFileEntryTarget(fakeBtn({ title: 'src/a.ts', text: 'a.ts:0' })), { path: 'src/a.ts' });
+  assert.equal(resolveFileEntryTarget(fakeBtn({})), null);
 });

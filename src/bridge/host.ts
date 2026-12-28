@@ -164,8 +164,9 @@ export type FileTarget = string | { fsPath?: string; toString(): string };
 export interface BridgeMessageDeps {
   /** 打开外部链接（生产接 vscode.env.openExternal，返回是否成功） */
   openExternal(url: string): Thenable<boolean>;
-  /** 打开文本文档/文件（生产接 vscode.open；接受路径字符串或 findFilesByName 返回的句柄） */
-  openTextDocument(target: FileTarget): Thenable<void>;
+  /** 打开文本文档/文件（生产接 vscode.open；接受路径字符串或 findFilesByName 返回的句柄）
+   *  line 可选（1-based）：带行号的链接需在打开后定位到该行（零基行 line-1） */
+  openTextDocument(target: FileTarget, line?: number): Thenable<void>;
   /** 弹用户可见提示（生产接 vscode.window.showWarningMessage，测试注入假实现以断言） */
   showWarning(msg: string): void;
   /** 工作区根目录（相对路径解析的兜底基准，生产由扩展入口注入） */
@@ -248,7 +249,7 @@ function displayTarget(target: FileTarget): string {
  * @param joinedPath 按 cwd/工作区根拼接后的绝对路径（仅用于「找不到」的提示文案）
  * @param deps 桥接依赖（findFilesByName 的返回值原样交给 openTextDocument）
  */
-async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeMessageDeps): Promise<void> {
+async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeMessageDeps, line?: number): Promise<void> {
   const name = basename(rawPath);
   let hits: FileTarget[] = [];
   if (name !== '' && deps.workspaceRoot !== undefined && deps.findFilesByName !== undefined) {
@@ -261,7 +262,7 @@ async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeM
   }
   if (hits.length === 1) {
     try {
-      await deps.openTextDocument(hits[0]);
+      await deps.openTextDocument(hits[0], line);
     } catch (err) {
       deps.showWarning(`无法打开文件：${displayTarget(hits[0])}（${errSummary(err)}）`);
     }
@@ -574,6 +575,7 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
   }
   if (msg.type === 'bridgeOpenFile') {
     const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+    const line = typeof msg.line === 'number' && Number.isInteger(msg.line) && msg.line > 0 ? msg.line : undefined;
     if (r.kind === 'abs' && deps.isDirectory !== undefined) {
       let dir = false;
       try {
@@ -599,14 +601,14 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
     // 否则会话 cwd 里的真文件会被工作区里另一个同名文件顶掉。只有确实不存在时才退化为按名查找。
     if (r.kind === 'abs' && deps.exists !== undefined && deps.findFilesByName !== undefined) {
       if (!(await deps.exists(r.path))) {
-        await openByFileName(msg.path, r.path, deps);
+        await openByFileName(msg.path, r.path, deps, line);
         return;
       }
     }
     if (r.kind === 'abs') {
       try {
         // 打开文档可能因文件不存在/无权限等失败，捕获后给用户可见反馈而非未处理拒绝
-        await deps.openTextDocument(r.path);
+        await deps.openTextDocument(r.path, line);
       } catch (err) {
         // 文案内联固定提示（本模块纯逻辑，直接断言，与 Task 7 的 i18n 无关）
         deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);

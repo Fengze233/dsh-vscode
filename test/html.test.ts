@@ -367,3 +367,8 @@ test('readyPage 携带 Reload 恢复会话 id，并转发桥接的 activeSession
   const plain = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
   assert.ok(plain.includes('const RESTORE_SESSION_ID = "";'), '缺省为空串（不恢复）');
 });
+
+test('readyPage 转发 openFile 的 line 字段（带行号链接）', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  assert.ok(html.includes('Number.isInteger(d.line) && d.line > 0 ? { line: d.line } : {}'), '应把合法的 line 一起转发给扩展');
+});

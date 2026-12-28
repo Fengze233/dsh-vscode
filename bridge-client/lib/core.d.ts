@@ -107,6 +107,7 @@ export const FILE_ENTRY_SELECTOR: string;
 
 /** 从被点击的文件入口按钮解析要转发的路径（title 优先；aria-label 仅作兜底）；无法判断返回 null */
 export function resolveFileEntryPath(btn: unknown): string | null;
+export function resolveFileEntryTarget(btn: unknown): { path: string; line?: number } | null;
 
 /** 修改文件的工具名（write / edit / apply_patch）：工具行文件链接应打开 VS Code diff */
 export const FILE_MUTATION_TOOLS: readonly string[];
