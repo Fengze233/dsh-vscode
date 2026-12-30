@@ -7,9 +7,9 @@
 // 分工：core.js 保持纯函数、无 DOM、无 window 引用；本文件只做 DOM 事件绑定与 postMessage。
 // 额外职责（Task 复制修复 v0.2.4）：VS Code 在 macOS 上会吞掉嵌套 iframe 里的
 // Cmd+C / Cmd+V / Cmd+A 等标准快捷键与右键菜单（microsoft/vscode#129178 / #180234），
-// 因此握手成功后由本文件捕获 keydown/contextmenu：keydown 用 document.execCommand
+// 因此握手成功后由本文件捕获 keydown，用 document.execCommand
 // 模拟标准编辑命令（复制/粘贴/剪切/全选/撤销/重做），失败时经剪贴板桥接兜底；
-// contextmenu 弹出自定义右键菜单，不再依赖 VS Code 的原生菜单。
+// contextmenu 在冒泡阶段为 DSH 未处理的右键操作提供编辑菜单。
 window.__ModuleLoader__.load({
   // id 必须等于 package.json 的 name（节点侧以此作为图条目 id 与 URL 路径）
   id: "dsh-vscode-bridge",
@@ -691,6 +691,9 @@ window.__ModuleLoader__.load({
         // 因此统一拦截：白名单协议转发给扩展打开，其余显式协议只阻止导航。
         const anchor = target.closest("a");
         if (anchor) {
+          // DSH 下载原件时会点击临时链接。仅放行同源 Blob 下载，仍拦截普通导航。
+          if (anchor.protocol === "blob:" && anchor.hasAttribute("download") &&
+              anchor.origin !== "null" && anchor.origin === window.location.origin) return;
           const action = anchorClickAction(anchor.href);
           if (action === "open") {
             e.preventDefault();
@@ -785,9 +788,9 @@ window.__ModuleLoader__.load({
       void handleEditCommand(cmd);
     }
 
-    // —— contextmenu 拦截：弹出自定义右键菜单（VS Code 不向 iframe 弹原生菜单） ——
+    // DSH 的图片、文件等菜单先处理事件，编辑菜单只在冒泡到 window 后兜底。
     function onContextMenu(e) {
-      if (bridgeToken === "") return; // 未握手（普通浏览器）保留原生右键菜单
+      if (bridgeToken === "" || e.defaultPrevented) return;
       e.preventDefault();
       e.stopPropagation();
       showMenuAt(e.clientX, e.clientY);
@@ -1783,7 +1786,7 @@ window.__ModuleLoader__.load({
       bindPageCleanup();
       listen(window, "message", onParentMessage);
       listen(window, "keydown", onKeyDown, true);
-      listen(window, "contextmenu", onContextMenu, true);
+      listen(window, "contextmenu", onContextMenu);
       listen(window, "focus", notifyPanelFocus);
       listen(document, "pointerdown", notifyPanelFocus, true);
       listen(window, "focus", () => notifyIframeFocus(true));

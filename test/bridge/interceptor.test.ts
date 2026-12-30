@@ -782,6 +782,81 @@ test('Critical 回归：视觉成功路径消费缓存后，同名新图不会�
   }
 });
 
+test('右键先交给 DSH，编辑菜单在卸载和重挂后不会残留或重复', (t) => {
+  let dispose!: () => void;
+  const ctx = { effect(register: () => () => void) { dispose = register(); } };
+  const b = loadBridge({
+    fetch: async () => jsonResponse(ACCEPT_BODY),
+    ctx,
+  });
+  t.after(() => rmSync(b.outDir, { recursive: true, force: true }));
+  const capture = new Set<(ev: Event) => void>();
+  const { addEventListener, removeEventListener } = b.window;
+  b.window.addEventListener = (type: string, fn: any, useCapture: boolean) => {
+    if (type === 'contextmenu' && useCapture) capture.add(fn);
+    else addEventListener(type, fn);
+  };
+  b.window.removeEventListener = (type: string, fn: any, useCapture: boolean) => {
+    if (type === 'contextmenu' && useCapture) capture.delete(fn);
+    else removeEventListener(type, fn);
+  };
+  const menus: any[] = [];
+  const styles: any[] = [];
+  const appendTo = (nodes: any[]) => (node: any) => {
+    nodes.push(node);
+    node.remove = () => {
+      const i = nodes.indexOf(node);
+      if (i >= 0) nodes.splice(i, 1);
+    };
+  };
+  b.document.body.append = appendTo(menus);
+  b.document.head.append = appendTo(styles);
+  const create = b.document.createElement;
+  b.document.createElement = () => ({
+    ...create(), removeEventListener() {}, getBoundingClientRect: () => ({ width: 100, height: 100 }),
+  });
+  const dispatch = (target?: (ev: Event) => void) => {
+    const ev = new Event('contextmenu', { bubbles: true, cancelable: true });
+    for (const fn of capture) fn(ev);
+    if (!ev.cancelBubble) target?.(ev);
+    if (!ev.cancelBubble) b.windowListeners.get('contextmenu')?.forEach(fn => fn(ev));
+    return ev.defaultPrevented;
+  };
+
+  const mod = b.apply();
+  assert.equal(dispatch(), false, '未握手时保留浏览器菜单');
+  const hello = () => b.emitWin('message', { kind: 'bridgeHello', token: 'test' });
+  hello();
+  let opened = 0;
+  for (const stop of [true, false]) {
+    dispatch(ev => {
+      opened++;
+      ev.preventDefault();
+      if (stop) ev.stopPropagation();
+    });
+  }
+  assert.equal(opened, 2, '图片菜单和仅调用 preventDefault 的菜单都能收到事件');
+  assert.equal(menus.length, 0);
+  b.document.activeElement = { tagName: 'TEXTAREA' };
+  assert.equal(dispatch(), true);
+  assert.equal(menus.length, 1);
+  assert.equal(styles.length, 1);
+  dispose();
+  assert.equal(b.windowListeners.get('contextmenu')?.size, 0);
+  assert.equal(menus.length, 0);
+  assert.equal(styles.length, 0);
+  b.reapply(mod);
+  hello();
+  assert.equal(capture.size, 0);
+  assert.equal(b.windowListeners.get('contextmenu')?.size, 1);
+  assert.equal(dispatch(), true);
+  assert.equal(menus.length, 1);
+  assert.equal(styles.length, 1);
+  assert.equal(menus[0].style.display, 'block');
+  b.windowListeners.get('keydown')?.forEach(fn => fn({ key: 'Escape' }));
+  assert.equal(menus[0].style.display, 'none');
+});
+
 test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给扩展打开；未白名单协议只阻止导航', async () => {
   const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
   try {
@@ -789,10 +864,13 @@ test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给�
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
 
     // 模拟点击 <a>：记录 preventDefault 是否被调用
-    const click = (href: string) => {
+    const click = (href: string, download = false) => {
       let prevented = false;
       const anchor: any = {
         href,
+        protocol: new URL(href).protocol,
+        origin: new URL(href).origin,
+        hasAttribute: (name: string) => name === 'download' && download,
         closest: (sel: string) => (sel === 'a' ? anchor : null),
       };
       b.emitDoc('click', { target: anchor, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
@@ -809,6 +887,15 @@ test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给�
     assert.equal(click('https://example.com/a'), true);
     assert.equal(opened().length, 2);
     assert.equal(opened()[1].url, 'https://example.com/a');
+
+    // DSH 将原图读为同源 Blob，再点击带 download 的链接。
+    b.window.location.origin = new URL(b.window.location.href).origin;
+    const blob = 'blob:http://127.0.0.1:3080/image';
+    assert.equal(click(blob, true), false, '允许浏览器下载原图');
+    assert.equal(click(blob), true, '仍阻止直接导航到 Blob');
+    assert.equal(click('blob:https://example.com/image', true), true);
+    assert.equal(click('data:text/html,x', true), true);
+    assert.equal(click('javascript:alert(1)', true), true);
 
     // 未列入白名单的显式协议：只阻止导航，不转发
     assert.equal(click('tel:10086'), true, 'tel: 必须 preventDefault');
