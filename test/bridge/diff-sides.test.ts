@@ -37,6 +37,15 @@ test('computeDiffSides：本轮删除（after=false）→ 从 hunk 恢复改前�
   assert.equal(hunkBeforeText([hunk(2, 2, 0, 0, [' a', '-b'])]), null);
 });
 
+test('删除时逐段核对旧侧行数，新增行不计入，拒绝缺行、多行和累计超限', () => {
+  const first = hunk(1, 2, 0, 0, [' one', '+new', '-two']);
+  const second = hunk(3, 1, 0, 0, ['-three']);
+  assert.equal(hunkBeforeText([first, second]), 'one\ntwo\nthree');
+  assert.equal(computeDiffSides(diff(true, false, [hunk(1, 2, 0, 0, ['-one'])]), null), null);
+  assert.equal(hunkBeforeText([first, { ...second, lines: [' one', '-extra'] }]), null);
+  assert.equal(hunkBeforeText([first, hunk(3, 19999, 0, 0, Array(19999).fill('-x'))]), null);
+});
+
 test('computeDiffSides：hunk 与当前内容对不上 → null（不展示错位 diff）', () => {
   const h = hunk(1, 2, 1, 2, [' a', '-b', '+c']);
   assert.equal(reverseApplyHunks([h], 'a\nzzz\n'), null);

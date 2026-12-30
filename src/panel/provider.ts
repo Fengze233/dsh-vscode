@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { randomUUID } from 'node:crypto';
 import * as nodeFs from 'node:fs/promises';
 import { ServiceManager } from '../service/manager';
+import { isSupportedWorkspaceUri } from '../workspaceRoot';
 import { handleBridgeMessage } from '../bridge/host';
 import { describeNestedGitRepo, readGitOriginal } from '../bridge/git-original';
 import type { SnapshotFile, SnapshotTurnInput } from '../bridge/changes-snapshots';
@@ -27,6 +28,8 @@ export type AuthUiState = 'ok' | 'needed' | 'pending';
 export interface PanelProviderUiOpts {
   /** 会话状态 getter：ok=可直接进 iframe；needed=显示「需要登录」引导页；pending/undefined=加载中 */
   authState?: () => AuthUiState | undefined;
+  /** 旧版服务无需登录也可能返回 'ok'，跨根访问还需有效的认证会话。 */
+  hasAuthenticatedSession?: () => boolean;
   /** iframe 基地址覆盖（本地代办代理就绪后返回其 baseUrl；null=回退 dsh 真实地址） */
   frameBaseOverride?: () => string | null;
   /** 「需要登录」页提交启动网址的回调（扩展校验并兑换） */
@@ -96,12 +99,15 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   private insertWaiter: ((ok: boolean) => void) | null = null;
   /** 当前绑定的 webview 宿主（侧边栏视图或编辑区面板；未打开时为 null） */
   private webview: vscode.Webview | null = null;
+  private messageSubscription?: vscode.Disposable;
   /** 曾处于 ready：用于区分"服务断开"与"手动停止"两种占位页 */
   private wasConnected = false;
   /** 面板是否已首次打开过（用于一次性回调） */
   private openedOnce = false;
   /** 桥接握手 token：一次性防伪凭据，用密码学随机数（不可预测） */
-  private readonly bridgeToken = randomUUID();
+  private bridgeToken = randomUUID();
+  private bridgeEpoch = 0;
+  private openGeneration?: string;
   /** 解析后的本地可达 URL（远程=隧道 URL、本地=原 URL；仅 ready 且远程启用时被设置） */
   private pendingExternalUrl: string | null = null;
   /** 渲染代数：递增使进行中的异步 URL 解析过期，防止乱序覆盖 */
@@ -154,6 +160,9 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
    * 不解除 manager 订阅的话，关掉的标签页会一直留在监听器表里（每开一页多一份）。
    */
   dispose(): void {
+    this.messageSubscription?.dispose();
+    this.messageSubscription = undefined;
+    this.openGeneration = undefined;
     this.unsubscribeFromManager?.();
     this.unsubscribeFromManager = null;
     this.webview = null;
@@ -257,6 +266,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
    * 渲染 / 桥接 / 状态订阅逻辑，差异只在宿主生命周期（创建与解绑由扩展入口负责）。
    */
   resolveWebview(webview: vscode.Webview): void {
+    if (webview === this.webview) return;
+    this.messageSubscription?.dispose();
     // 侧边栏视图被重建（新 webview）时重置绑定状态：新页面可以重新绑定一次；
     // 同时放行等待中的「添加到对话」，避免命令挂住。同一个 webview 重复绑定不重置。
     if (this.webview !== null && this.webview !== webview) this.resetWorkspaceBootstrap();
@@ -265,7 +276,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     // 注意：retainContextWhenHidden 不在这里设置——它不是 WebviewOptions 字段，
     // 由注册视图 / createWebviewPanel 的选项传入（隐藏面板时保留 iframe 会话）。
     webview.options = { enableScripts: true };
-    webview.onDidReceiveMessage((msg: PanelMessage) => {
+    this.messageSubscription = webview.onDidReceiveMessage((msg: PanelMessage) => {
+      if (webview !== this.webview) return;
       // 任何来自页面的消息都说明用户正在操作这个面板；据此更新目标选择
       this.markActive();
       this.onMessage(msg);
@@ -287,7 +299,12 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
 
   /** 解绑 webview（编辑区面板关闭时调用）：防止向已销毁的宿主渲染或投递消息 */
   detach(webview: vscode.Webview): void {
-    if (this.webview === webview) this.webview = null;
+    if (this.webview === webview) {
+      this.messageSubscription?.dispose();
+      this.messageSubscription = undefined;
+      this.openGeneration = undefined;
+      this.webview = null;
+    }
   }
 
   /**
@@ -364,6 +381,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
 
   /** 处理面板内按钮消息（全部转交给 manager 或对应命令） */
   private onMessage(msg: PanelMessage): void {
+    if (msg.type === 'bridgeOpenFile' && (!this.bridgeEnabled() || !this.openGeneration
+      || msg.generation !== this.openGeneration)) return;
     switch (msg.type) {
       case 'retry':
       case 'reconnect':
@@ -460,7 +479,14 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         // 桥接上报当前显示的会话变化：交给扩展持久化（Reload Window 后恢复用）
         if (typeof msg.sessionId === 'string' && msg.sessionId !== '') this.ui.onActiveSession?.(msg.sessionId);
         break;
+      case 'bridgeReset':
+        if (msg.generation !== this.bridgeToken + ':' + (this.bridgeEpoch + 1)) return;
+        this.bridgeEpoch++;
+        this.openGeneration = undefined;
+        break;
       case 'bridgeAck':
+        if (msg.generation !== this.bridgeToken + ':' + this.bridgeEpoch) return;
+        this.openGeneration = msg.ok ? msg.generation : undefined;
         // 握手回执：通知注入的回调（Task 7 据此评估桥接状态；version 供日志确认桥接代码版本）
         this.onBridgeAck?.(msg.ok, msg.version);
         break;
@@ -473,18 +499,58 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** 仅通过当前认证代理向本地 DSH 服务核实工作区根。 */
+  private async registeredRoots(): Promise<string[]> {
+    const local = (hostname: string) => ['127.0.0.1', 'localhost', '[::1]'].includes(hostname);
+    const target = this.rawUrl();
+    const proxy = this.ui.frameBaseOverride?.();
+    const authenticated = () => this.manager.getSnapshot().state === 'ready'
+      && this.ui.authState?.() === 'ok' && this.ui.hasAuthenticatedSession?.() === true
+      && this.rawUrl() === target && this.ui.frameBaseOverride?.() === proxy;
+    if (!proxy || !authenticated() || !local(new URL(target).hostname)) return [];
+    const url = new URL('/api/vscode.workspaces', proxy);
+    if (url.origin === new URL(target).origin) return [];
+    if (!local(url.hostname) || url.protocol !== 'http:') return [];
+    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(3000) });
+    if (!response.ok) throw new Error('无法核实 DSH 工作区 (HTTP ' + response.status + ')');
+    const body = await response.json() as { roots?: unknown };
+    if (!authenticated()) return [];
+    return Array.isArray(body.roots) ? body.roots.filter(root => typeof root === 'string') : [];
+  }
+
+  private supportedFolders(): vscode.WorkspaceFolder[] {
+    return (vscode.workspace.workspaceFolders ?? [])
+      .filter(({ uri }) => isSupportedWorkspaceUri(uri, vscode.env.remoteName));
+  }
+
   /** 桥接落盘/删除依赖：图片缓存写文件/删文件（node:fs/promises）与回执投递（webview.postMessage） */
   private bridgeDeps(): Parameters<typeof handleBridgeMessage>[1] {
+    const generation = this.openGeneration;
+    let roots: Promise<string[]> | undefined;
+    const folders = this.supportedFolders();
     return {
       openExternal: (u) => vscode.env.openExternal(vscode.Uri.parse(u)),
-      // 用 vscode.open 而不是 window.showTextDocument：后者只能开文本编辑器，
-      // 点图片/PDF 会抛「File seems to be binary and cannot be opened as text」（issue #33）。
-      // vscode.open 由 VS Code 自选编辑器：文本→文本编辑器、图片→图片预览、PDF→内建 PDF 预览、
-      // 未知二进制→占位页（提示而非报错）。依赖契约仍为 Thenable<void>，故不返回其执行结果。
-      openTextDocument: async (p) => {
+      workspaceRoots: folders.map(folder => folder.uri.fsPath),
+      registeredRoots: () => roots ??= this.registeredRoots(),
+      openTextDocument: async (p, request) => {
+        if (generation !== this.openGeneration) throw new Error('面板已重载');
         // p 可能是绝对路径字符串，也可能是 findFilesByName 返回的 Uri（虚拟工作区必须保留 scheme）
         const target = typeof p === 'string' ? vscode.Uri.file(p) : (p as vscode.Uri);
-        await vscode.commands.executeCommand('vscode.open', target, { preview: false });
+        const binary = /\.(?:png|jpe?g|webp|gif|ico|bmp|tiff?|avif|heic|pdf|zip|7z|rar|t[gbx]z|tar|gz|bz2|xz|zst|jar|vsix|docx?|xlsx?|pptx?|mp[34]|mov|webm|wav|ogg|woff2?|ttf|exe|dll|bin|wasm)$/i;
+        if (request?.line === undefined || request.kind === 'image' || binary.test(target.fsPath)) {
+          await vscode.commands.executeCommand('vscode.open', target, { preview: false });
+          return;
+        }
+        const doc = await vscode.workspace.openTextDocument(target);
+        if (generation !== this.openGeneration) throw new Error('面板已重载');
+        const start = Math.min(request.line, doc.lineCount) - 1;
+        const end = Math.min(request.endLine ?? request.line, doc.lineCount) - 1;
+        const column = Math.min((request.column ?? 1) - 1, doc.lineAt(start).text.length);
+        const last = request.endLine === undefined ? column : doc.lineAt(end).text.length;
+        const editor = await vscode.window.showTextDocument(doc, { preview: false });
+        if (generation !== this.openGeneration) throw new Error('面板已重载');
+        editor.selection = new vscode.Selection(start, column, end, last);
+        editor.revealRange(editor.selection);
       },
       // 用户提示统一走 vscode.window.showWarningMessage（host 层不 import vscode，保持纯逻辑可单测）
       showWarning: (m) => void vscode.window.showWarningMessage(m),
@@ -494,19 +560,12 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         // 这个名字来自页面文案，不是用户输入的搜索式：路径分隔符、scheme 冒号与 glob 元字符一律不放行
         if (/[\\/]/.test(name)) return [];
         if ([':', '*', '?', '[', ']', '{', '}'].some((c) => name.includes(c))) return [];
-        return await vscode.workspace.findFiles(`**/${name}`, '**/{.git,node_modules}/**', 50);
-      },
-      // 判断路径是否真实存在（issue #43）。用异步 workspace.fs.stat 而不是同步 existsSync：
-      // 后者跑在扩展宿主主线程上，网络盘/断线 SSHFS 会把宿主卡住。只有「确实不存在」才返回 false，
-      // 其他错误（EACCES 等）一律按「存在」处理，保持原来的「尝试打开」语义。
-      exists: async (p) => {
-        try {
-          await vscode.workspace.fs.stat(vscode.Uri.file(p));
-          return true;
-        } catch (err) {
-          const code = (err as { code?: string }).code;
-          return code !== 'FileNotFound' && code !== 'ENOENT';
-        }
+        const hits = await vscode.workspace.findFiles(`**/${name}`, '**/{.git,node_modules}/**', 50);
+        return hits.filter(hit => {
+          const folder = vscode.workspace.getWorkspaceFolder(hit);
+          return folder && folders.some(({ uri }) => uri.scheme === hit.scheme && uri.authority === hit.authority
+            && uri.toString() === folder.uri.toString());
+        });
       },
       // 图片缓存：以 base64 写入（node:fs/promises 支持 base64 编码字符串）；删除用 unlink
       writeFile: async (p, b64) => {
@@ -518,15 +577,6 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       // 「在 VS Code 里看改动」：读当前文件文本 + git HEAD 基线 + 打开原生 diff。
       // 读不到（二进制/不存在）时由 host 回退成直接打开文件，绝不让点击变哑。
       readGitOriginal: async (p) => vscode.workspace.isTrusted ? readGitOriginal(p) : null,
-      // 目录 / 嵌套 git 仓库（gitlink）的改动：不能当文本文件 diff，明确提示而不是静默无反应
-      isDirectory: async (p) => {
-        try {
-          const stat = await vscode.workspace.fs.stat(vscode.Uri.file(p));
-          return (stat.type & vscode.FileType.Directory) !== 0;
-        } catch {
-          return false;
-        }
-      },
       describeGitRepo: async (p) => {
         if (!vscode.workspace.isTrusted) return null;
         const info = await describeNestedGitRepo(p);
@@ -534,6 +584,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       },
       // 对话里的文件夹路径：工作区内 → 在 VS Code 资源管理器里定位；工作区外 → 用系统文件管理器打开
       openDirectory: async (p) => {
+        if (generation !== this.openGeneration) throw new Error('面板已重载');
         const uri = vscode.Uri.file(p);
         const folder = vscode.workspace.getWorkspaceFolder?.(uri);
         if (folder !== undefined) {
@@ -677,6 +728,9 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   private render(): void {
     const w = this.webview;
     if (!w) return;
+    this.bridgeToken = randomUUID();
+    this.bridgeEpoch = 0;
+    this.openGeneration = undefined;
     const nonce = Math.random().toString(36).slice(2);
     const { host, port } = this.manager.getTarget();
     const ctx: PageCtx = { nonce, cspSource: w.cspSource, frameHosts: [`http://${host}:${port}`] };
@@ -706,6 +760,11 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
           const frameUrl = this.pendingExternalUrl ?? s.url ?? this.rawUrl();
           ctx.frameHosts = [new URL(frameUrl).origin];
           const lastSessionId = this.ui.lastSessionId?.();
+          const selected = this.workspaceRoot();
+          const workspaceRoot = this.supportedFolders().find(({ uri }) => uri.fsPath === selected)?.uri.fsPath;
+          const bootstrapWorkspace = !!workspaceRoot && !lastSessionId
+            && !this.workspaceBootstrapDone && this.ui.bootstrapWorkspace?.() === true;
+          if (bootstrapWorkspace) this.workspaceBootstrapRequested = true;
           html = readyPage(
             frameUrl,
             ctx,
@@ -713,18 +772,9 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
               token: this.bridgeToken,
               enabled: this.bridgeEnabled(), // 由 dsh.bridge.enabled 配置驱动（Task 7 接入）
               imageFallback: this.imageFallback(), // v0.3.0：降级开关随握手消息带给桥接客户端
-              workspaceRoot: this.workspaceRoot(), // v0.5.1：新标签页绑定 VS Code 工作区（无文件夹时 undefined）
-              // Reload Window 后恢复上次对话：把扩展持久化的最近活跃会话发给桥接；有它时不再请求工作区空白会话
-              ...(typeof lastSessionId === 'string' && lastSessionId !== '' ? { restoreSessionId: lastSessionId } : {}),
-              // 收到绑定完成回执后不再请求：页面重渲染（缩放/鉴权刷新）会重载 iframe，
-              // 早停会把桥接侧还没跑完的异步绑定打断，所以必须等回执而不是等握手
-              bootstrapWorkspace: (() => {
-                const bootstrap = this.workspaceBootstrapDone || (typeof lastSessionId === 'string' && lastSessionId !== '')
-                  ? false
-                  : (this.ui.bootstrapWorkspace?.() ?? false);
-                if (bootstrap) this.workspaceBootstrapRequested = true;
-                return bootstrap;
-              })(),
+              workspaceRoot,
+              bootstrapWorkspace,
+              ...(lastSessionId ? { restoreSessionId: lastSessionId } : {}),
             },
             // 面板缩放（issue #8）：未接线时 1（不缩放）
             this.ui.zoomLevel?.() ?? 1,

@@ -7,6 +7,9 @@ import assert from 'node:assert/strict';
 import { resolveBridgePath, handleBridgeMessage, saveImageToCwd, deleteImageFiles, cleanupAllImageCaches, cleanupStaleImageCaches, createImageRegistry } from '../../src/bridge/host';
 
 import { join, resolve } from 'node:path';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import type { BridgeMessageDeps } from '../../src/bridge/host';
 
 // 跨平台绝对路径：Windows 上 '/x' 不是绝对路径（isAbsolute 返回 false），
 // 会被生产逻辑当作相对路径或拒绝；测试统一用 resolve 生成平台真绝对路径。
@@ -18,6 +21,208 @@ const ROOT = abs('/root');
 const WS_ROOT = join(WS, 'root');
 const IMG0 = join(WS, 'dsh-imgcache-a-0.png');
 const IMG1 = join(WS, 'dsh-imgcache-a-1.jpg');
+
+// 模拟旧测试中的虚拟文件树，仍走与真实磁盘完全相同的授权检查。
+function fakeDisk(missing = false, directory = false) {
+  const workspaceRoots = [WS, PROJ, VAULT];
+  return {
+    workspaceRoots,
+    localFs: {
+      async realpath(path: string) {
+        if (missing && [join(VAULT, 'Fig1.png'), join(VAULT, 'figures', 'Fig1.png')].includes(path)) {
+          throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        }
+        return path;
+      },
+      async stat(path: string) {
+        const dir = directory || workspaceRoots.includes(path);
+        return { isDirectory: () => dir, isFile: () => !dir };
+      },
+    },
+  };
+}
+
+test('精确请求和旧绝对路径缺失都不能触发按名查找', async () => {
+  let searches = 0;
+  const warnings: string[] = [];
+  const replies: any[] = [];
+  const deps: BridgeMessageDeps = {
+    workspaceRoot: process.cwd(),
+    workspaceRoots: [process.cwd()],
+    openExternal: async () => false,
+    openTextDocument: async () => assert.fail('不应打开'),
+    findFilesByName: async () => { searches++; return ['same.ts']; },
+    showWarning: message => warnings.push(message),
+    reply: async message => { replies.push(message); },
+  };
+  const path = join('missing-folder', 'same.ts');
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: resolve(path) }, deps);
+  await handleBridgeMessage({ type: 'bridgeOpenFile', version: 2, generation: 'g',
+    requestId: '1', kind: 'file', path }, deps);
+  assert.equal(searches, 0);
+  assert.equal(warnings.length, 2);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].ok, false);
+  assert.match(replies[0].error, /ENOENT/);
+});
+
+test('仅允许 VS Code 与 DSH 已登记根内的普通文件，拒绝伪造 cwd、越界和链接逃逸', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'dsh-exact-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const work = join(base, 'QuantWork');
+  const agents = join(base, 'agents');
+  const outside = join(base, 'agents-other');
+  for (const root of [work, agents, outside]) {
+    await mkdir(root);
+    await writeFile(join(root, 'file.ts'), 'test');
+  }
+  await symlink(outside, join(agents, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  const opened: unknown[] = [];
+  const replies: any[] = [];
+  const deps: BridgeMessageDeps = {
+    workspaceRoot: work,
+    workspaceRoots: [work],
+    registeredRoots: async () => [agents],
+    openExternal: async () => false,
+    openTextDocument: async (p, req) => { opened.push([p, req?.line]); },
+    showWarning: () => {},
+    reply: async m => { replies.push(m); },
+  };
+  const request = { type: 'bridgeOpenFile', version: 2, generation: 'g', kind: 'file',
+    requestId: 'id', cwd: agents, path: 'file.ts', line: 2 } as const;
+  await handleBridgeMessage(request, deps);
+  await handleBridgeMessage({ ...request, path: join(work, 'file.ts') }, deps);
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: join(agents, 'file.ts') }, deps);
+  assert.deepEqual(opened, [[await realpath(join(agents, 'file.ts')), 2],
+    [await realpath(join(work, 'file.ts')), 2], [await realpath(join(agents, 'file.ts')), undefined]]);
+  assert.deepEqual(replies.map(r => r.ok), [true, true]);
+  for (const extra of [{ cwd: outside }, { path: agents }, { path: join(outside, 'file.ts') },
+    { path: 'escape/file.ts' }, { path: '../agents/file.ts' }, { path: 'file:///a' }, { path: 'http://x' },
+    { path: '\\\\server\\share' }, { path: '//server/share' }, { path: '\\\\?\\C:\\x' },
+    { path: '\\\\.\\C:\\x' }, { path: 'file.ts:stream' }, { path: 'file.ts\0' },
+    { endLine: 1 }, { column: 0 }, { endLine: 3, column: 1 }]) {
+    const count = replies.length;
+    await handleBridgeMessage({ ...request, ...extra }, deps);
+    assert.equal(replies.length, count + 1);
+    assert.equal(replies[count].ok, false, JSON.stringify(extra));
+    assert.ok(replies[count].error);
+  }
+  assert.equal(opened.length, 3);
+
+  const directories: string[] = [];
+  deps.openDirectory = async p => { directories.push(p); };
+  deps.findFilesByName = async () => { assert.fail('精确目录不得按名查找'); };
+  for (const path of [work, agents, outside, join(agents, 'escape'), 'missing']) {
+    await handleBridgeMessage({ ...request, line: undefined, path }, deps);
+  }
+  assert.deepEqual(directories, [await realpath(work), await realpath(agents)]);
+  assert.deepEqual(replies.slice(-5).map(r => r.ok), [true, true, false, false, false]);
+});
+
+test('旧入口先验证 cwd，唯一命中和 diff 均不得通过目录联接越界', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'dsh-legacy-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = join(base, 'trusted');
+  const other = join(base, 'private');
+  await mkdir(root);
+  await mkdir(other);
+  await writeFile(join(other, 'secret.ts'), 'private');
+  await symlink(other, join(root, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  const escaped = join(root, 'link', 'secret.ts');
+  const log: string[] = [];
+  const warnings: string[] = [];
+  const deps: BridgeMessageDeps = {
+    workspaceRoot: root, workspaceRoots: [root],
+    openExternal: async () => false,
+    showWarning: message => warnings.push(message),
+    openTextDocument: async () => { log.push('open'); },
+    readFileText: async () => { log.push('read'); return null; },
+    readGitOriginal: async () => { log.push('git'); return null; },
+    openDiff: async () => { log.push('diff'); },
+    findFilesByName: async () => { log.push('search'); return [{ fsPath: escaped }]; },
+  };
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'secret.ts', cwd: other }, {
+    ...deps, localFs: {
+      realpath: async p => { log.push('realpath'); return p; },
+      stat: async () => { log.push('stat'); return { isFile: () => false, isDirectory: () => true }; },
+    },
+  });
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'secret.ts' }, {
+    ...deps, workspaceRoots: [], workspaceRoot: other,
+  });
+  assert.deepEqual(log, []);
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'secret.ts' }, deps);
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: escaped }, deps);
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: escaped }, { ...deps, openDiff: undefined });
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: escaped,
+    snapshot: { sessionId: 's', seq: 1, index: 0 } }, {
+    ...deps, findTurnSnapshot: async () => ({ path: escaped, before: 'x', after: 'x' }),
+  });
+  assert.deepEqual(log, ['search']);
+  assert.equal(warnings.length, 6);
+  assert.ok(warnings.slice(2).every(message => message.includes('越出工作区')));
+});
+
+const deletion = {
+  kind: 'text' as const, before: true, after: false, coarse: false,
+  hunks: [{ oldStart: 1, oldLines: 2, newStart: 0, newLines: 0, lines: ['-one', '-two'] }],
+};
+
+function deletionDeps(root: string, calls: string[]): BridgeMessageDeps {
+  return {
+    workspaceRoots: [root], workspaceRoot: root,
+    openExternal: async () => false,
+    showWarning: () => { calls.push('warning'); },
+    openTextDocument: async () => { calls.push('open'); },
+    readFileText: async () => { calls.push('read'); return null; },
+    readGitOriginal: async () => { calls.push('git'); return null; },
+  };
+}
+
+test('已删除文件预采集从 hunk 保存全文快照，拒绝越界父目录和不完整 hunk', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'dsh-deletion-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = join(base, 'root');
+  await mkdir(root);
+  await symlink(base, join(root, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  const calls: string[] = [];
+  const saved: unknown[] = [];
+  const untrusted = { ...deletion, hunks: [{ ...deletion.hunks[0],
+    get lines() { calls.push('未授权就读取 hunk'); return ['-one', '-two']; },
+  }] };
+  await handleBridgeMessage({ type: 'bridgeSnapshotTurn', sessionId: 's', seq: 2, files: [
+    { index: 0, path: 'gone/a.ts', diff: deletion },
+    { index: 1, path: 'escape/gone/b.ts', diff: untrusted },
+    { index: 2, path: '../outside.ts', diff: deletion },
+    { index: 3, path: 'bad.ts', diff: { ...deletion, hunks: [] } },
+    { index: 4, path: 'short.ts', diff: { ...deletion, hunks: [{ ...deletion.hunks[0], lines: ['-one'] }] } },
+  ] }, {
+    ...deletionDeps(root, calls),
+    saveTurnSnapshot: async turn => { saved.push(...turn.files); },
+  });
+  assert.deepEqual(saved, [{ index: 0, path: 'gone/a.ts', absolutePath: join(root, 'gone', 'a.ts'),
+    before: 'one\ntwo', after: '' }]);
+  assert.deepEqual(calls, []);
+});
+
+test('已删除文件首次点击无持久快照时展示空右侧，不读文件或回退直开', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-deletion-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const calls: string[] = [];
+  const opened: unknown[] = [];
+  const deps: BridgeMessageDeps = {
+    ...deletionDeps(root, calls),
+    findTurnSnapshot: async () => { calls.push('lookup'); return null; },
+    openDiff: async args => { opened.push(args); },
+  };
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: 'a.ts', diff: deletion,
+    snapshot: { sessionId: 's', seq: 2, index: 0 } }, deps);
+  assert.deepEqual(calls, ['lookup']);
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: 'bad.ts', diff: { ...deletion, after: true } }, deps);
+  await handleBridgeMessage({ type: 'bridgeOpenDiff', path: root, diff: deletion }, deps);
+  assert.deepEqual(calls, ['lookup', 'warning', 'warning']);
+  assert.deepEqual(opened, [{ name: 'a.ts', path: join(root, 'a.ts'), before: 'one\ntwo', after: '' }]);
+});
 
 test('resolveBridgePath 处理绝对/相对/危险协议', () => {
   // 绝对路径直接采用（忽略 cwd 与工作区根）
@@ -81,6 +286,7 @@ test('handleBridgeMessage openFile 调用打开文档', async () => {
   // 相对路径 + cwd → 解析为绝对路径后交给 openTextDocument
   const opened: unknown[] = [];
   await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'src/main.ts', cwd: PROJ }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async (p) => { opened.push(p); },
     showWarning: () => {},
@@ -94,6 +300,7 @@ test('handleBridgeMessage bridgeOpenDiff：git HEAD 基线 + 当前文本 → �
   const opened: unknown[] = [];
   let warned = 0;
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: join(WS, 'src', 'a.ts') }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async (p) => { opened.push(p); },
     showWarning: () => { warned += 1; },
@@ -109,6 +316,7 @@ test('handleBridgeMessage bridgeOpenDiff：非 git 工作区（readGitOriginal �
   // 不在 git 工作区 / 读不到文本：必须继续走「直接打开文件」，不能让点击变哑
   const opened: unknown[] = [];
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: join(WS, 'a.ts') }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async (p) => { opened.push(p); },
     showWarning: () => {},
@@ -135,6 +343,7 @@ test('handleBridgeMessage bridgeOpenDiff：相对路径无基准时给出可执�
 test('handleBridgeMessage bridgeOpenDiff：diff 打开抛错时提示，不冒未处理异常', async () => {
   const warnings: string[] = [];
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: join(WS, 'a.ts') }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: (m) => { warnings.push(m); },
@@ -151,6 +360,7 @@ test('handleBridgeMessage bridgeOpenDiff：git HEAD 基线 + 当前文本 → �
   const opened: unknown[] = [];
   let warned = 0;
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/src/a.ts' }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async (p) => { opened.push(p); },
     showWarning: () => { warned += 1; },
@@ -166,6 +376,7 @@ test('handleBridgeMessage bridgeOpenDiff：非 git 工作区（readGitOriginal �
   // 不在 git 工作区 / 读不到文本：必须继续走「直接打开文件」，不能让点击变哑
   const opened: unknown[] = [];
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async (p) => { opened.push(p); },
     showWarning: () => {},
@@ -185,6 +396,7 @@ test('handleBridgeMessage bridgeOpenDiff：带 DSH turn 快照时按 hunk 还原
       hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
     },
   }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => { throw new Error('should not open file'); },
     showWarning: () => {},
@@ -204,6 +416,7 @@ test('handleBridgeMessage bridgeOpenDiff：本轮新增文件 → 改前为空�
       hunks: [{ oldStart: 0, oldLines: 0, newStart: 1, newLines: 1, lines: ['+x'] }],
     },
   }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: () => {},
@@ -222,6 +435,7 @@ test('handleBridgeMessage bridgeOpenDiff：快照 hunk 与磁盘对不上时退�
       hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
     },
   }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: () => {},
@@ -239,6 +453,7 @@ test('handleBridgeMessage bridgeOpenDiff：相对 git HEAD 无改动时不打开
   const warnings: string[] = [];
   let diffCalled = false;
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async (p) => { opened.push(p); },
     showWarning: (m) => { warnings.push(m); },
@@ -268,6 +483,7 @@ test('handleBridgeMessage bridgeOpenDiff：相对路径无基准时给出可执�
 test('handleBridgeMessage bridgeOpenDiff：diff 打开抛错时提示，不冒未处理异常', async () => {
   const warnings: string[] = [];
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: '/ws/a.ts' }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: (m) => { warnings.push(m); },
@@ -322,6 +538,7 @@ test('handleBridgeMessage openFile 打开失败时提示用户', async () => {
   // 假 openTextDocument 抛错 → 应调用 showWarning，文案含解析后的路径与错误摘要，且不抛未处理异常
   const warnings: string[] = [];
   await handleBridgeMessage({ type: 'bridgeOpenFile', path: 'missing.ts', cwd: PROJ }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => { throw new Error('ENOENT: no such file'); },
     showWarning: (m) => { warnings.push(m); },
@@ -372,11 +589,11 @@ test('handleBridgeMessage openFile：目标存在时照旧打开，不触发按�
   await handleBridgeMessage(
     { type: 'bridgeOpenFile', path: 'Fig1.png', cwd: VAULT },
     {
+      ...fakeDisk(),
       openExternal: async () => true,
       openTextDocument: async (p) => { opened.push(p); },
       showWarning: () => {},
       workspaceRoot: VAULT,
-      exists: async () => true,
       findFilesByName: async () => { searched += 1; return []; },
     },
   );
@@ -397,7 +614,7 @@ test('handleBridgeMessage openFile：目标不存在时按基名唯一匹配后�
       openTextDocument: async (p) => { opened.push(p); },
       showWarning: (m) => { warnings.push(m); },
       workspaceRoot: VAULT,
-      exists: async () => false,
+      ...fakeDisk(true),
       findFilesByName: async (n) => { asked.push(n); return [hit]; },
     },
   );
@@ -416,7 +633,7 @@ test('handleBridgeMessage openFile：带目录的错路径也按基名兜底', a
       openTextDocument: async (p) => { opened.push(p); },
       showWarning: () => {},
       workspaceRoot: VAULT,
-      exists: async () => false,
+      ...fakeDisk(true),
       findFilesByName: async (n) => {
         assert.equal(n, 'Fig1.png', '应只拿基名去搜');
         return [{ fsPath: '/vault/ws/figs/Fig1.png', toString: () => 'x' }];
@@ -436,7 +653,7 @@ test('handleBridgeMessage openFile：同名多个时不猜，给出候选提示'
       openTextDocument: async (p) => { opened.push(p); },
       showWarning: (m) => { warnings.push(m); },
       workspaceRoot: VAULT,
-      exists: async () => false,
+      ...fakeDisk(true),
       findFilesByName: async () => [
         { fsPath: '/vault/a/Fig1.png', toString: () => 'x' },
         { fsPath: '/vault/b/Fig1.png', toString: () => 'x' },
@@ -459,7 +676,7 @@ test('handleBridgeMessage openFile：零命中时明确提示，不去开不存�
       openTextDocument: async (p) => { opened.push(p); },
       showWarning: (m) => { warnings.push(m); },
       workspaceRoot: VAULT,
-      exists: async () => false,
+      ...fakeDisk(true),
       findFilesByName: async () => [],
     },
   );
@@ -478,7 +695,7 @@ test('handleBridgeMessage openFile：按名查找抛错时提示，不冒未处�
       openTextDocument: async () => {},
       showWarning: (m) => { warnings.push(m); },
       workspaceRoot: VAULT,
-      exists: async () => false,
+      ...fakeDisk(true),
       findFilesByName: async () => { throw new Error('search exploded'); },
     },
   );
@@ -486,12 +703,13 @@ test('handleBridgeMessage openFile：按名查找抛错时提示，不冒未处�
   assert.ok(warnings[0].includes('search exploded'), `应含错误摘要：${warnings[0]}`);
 });
 
-test('handleBridgeMessage openFile：deps 未提供 exists/findFilesByName 时保持原行为', async () => {
+test('handleBridgeMessage openFile：deps 未提供 findFilesByName 时保持原行为', async () => {
   // 老调用方（未注入新依赖）不受影响
   const opened: unknown[] = [];
   await handleBridgeMessage(
     { type: 'bridgeOpenFile', path: 'Fig1.png', cwd: VAULT },
     {
+      ...fakeDisk(),
       openExternal: async () => true,
       openTextDocument: async (p) => { opened.push(p); },
       showWarning: () => {},
@@ -623,6 +841,7 @@ test('handleBridgeMessage bridgeSnapshotTurn：用当前磁盘 + hunk 还原两�
       },
     }],
   }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: () => {},
@@ -662,6 +881,7 @@ test('handleBridgeMessage bridgeSnapshotTurn：hunk 与磁盘对不上 / 没有�
       { index: 2, path: 'missing.ts', diff: diffReplace },
     ],
   }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: () => {},
@@ -689,7 +909,7 @@ test('handleBridgeMessage bridgeOpenDiff：命中持久化快照时直接用「�
     readGitOriginal: async () => { throw new Error('should not read git'); },
     openDiff: async (args) => { opened.push(args); },
     // 历史文件现已被同名目录取代，仍须打开存储的差异。
-    isDirectory: async () => true,
+    ...fakeDisk(false, true),
     findTurnSnapshot: async (ref) => {
       assert.deepEqual(ref, { sessionId: 's1', seq: 7, index: 0 });
       return { before: 'a\nb\n', after: 'a\nc\n', path: join(WS, 'a.ts') };
@@ -711,6 +931,7 @@ test('handleBridgeMessage bridgeOpenDiff：快照未命中时退回 msg.diff（�
       hunks: [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 2, lines: [' a', '-b', '+c'] }],
     },
   }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: () => {},
@@ -737,6 +958,7 @@ test('handleBridgeMessage bridgeSnapshotTurn：保存后回执快照下标（点
       },
     }],
   }, {
+    ...fakeDisk(),
     openExternal: async () => true,
     openTextDocument: async () => {},
     showWarning: () => {},
@@ -793,7 +1015,7 @@ test('bridgeOpenDiff：目标是嵌套 git 仓库目录时给出明确提示（�
     openTextDocument: async (p) => { opened.push(p); },
     showWarning: (m) => { warnings.push(m); },
     openDiff: async () => { opened.push('diff'); },
-    isDirectory: async () => true,
+    ...fakeDisk(false, true),
     describeGitRepo: async () => ({ head: '4ed4005', subject: 'chore: cleanup' }),
   });
   assert.deepEqual(opened, [], '不应再尝试 openTextDocument / vscode.diff 打开目录');
@@ -810,7 +1032,7 @@ test('bridgeOpenDiff / bridgeOpenFile：普通目录给出目录提示，不尝�
     openExternal: async () => true,
     openTextDocument: async (p: unknown) => { opened.push(p); },
     showWarning: (m: string) => { warnings.push(m); },
-    isDirectory: async () => true,
+    ...fakeDisk(false, true),
   };
   await handleBridgeMessage({ type: 'bridgeOpenDiff', path: join(WS, 'dir'), cwd: WS }, {
     ...base,
@@ -821,7 +1043,7 @@ test('bridgeOpenDiff / bridgeOpenFile：普通目录给出目录提示，不尝�
   assert.equal(warnings.length, 1);
   assert.ok(warnings[0].includes('directory'), `应提示是目录，实际：${warnings[0]}`);
 
-  await handleBridgeMessage({ type: 'bridgeOpenFile', path: join(WS, 'dir'), cwd: WS }, base);
+  await handleBridgeMessage({ type: 'bridgeOpenFile', path: process.cwd() }, { ...base, workspaceRoots: [process.cwd()] });
   assert.deepEqual(opened, []);
   assert.equal(warnings.length, 2);
   assert.ok(warnings[1].includes('directory'), `应提示是目录，实际：${warnings[1]}`);
@@ -835,7 +1057,7 @@ test('bridgeOpenFile：目标是目录且有 openDirectory 时在 VS Code 资源
     openExternal: async () => true,
     openTextDocument: async (p: unknown) => { openedDoc.push(p); },
     showWarning: (m: string) => { warnings.push(m); },
-    isDirectory: async () => true,
+    ...fakeDisk(false, true),
     openDirectory: async (p: string) => { openedDir.push(p); },
   };
   await handleBridgeMessage({ type: 'bridgeOpenFile', path: join(WS, 'icons'), cwd: WS }, base);
@@ -854,4 +1076,3 @@ test('bridgeOpenFile：目标是目录且有 openDirectory 时在 VS Code 资源
   assert.equal(warnings.length, 1);
   assert.ok(warnings[0].includes('directory'), `改动卡片仍应提示目录，实际：${warnings[0]}`);
 });
-

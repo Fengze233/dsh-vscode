@@ -3,10 +3,12 @@
 // VS Code 动作（打开外部浏览器 / 打开文本文档），并做协议白名单与路径解析的纵深防御。
 // 依赖注入设计：生产侧接 vscode API（openExternal / showTextDocument），测试侧注入假实现，
 // 保证纯逻辑可被 node:test 直接验证。
-import { isAbsolute, resolve, join, basename } from 'node:path';
+import { isAbsolute, resolve, join, basename, dirname, relative, sep } from 'node:path';
+import { lstat, realpath, stat } from 'node:fs/promises';
+import { validLocalPath, validLocalRequest, type LocalFileRequest } from '../../bridge-client/lib/core.js';
 import { t } from '../i18n';
 import type { PanelMessage } from '../panel/html';
-import { computeDiffSides } from './diff-sides';
+import { computeDiffSides, type TextChangesDiff } from './diff-sides';
 
 /** 图片缓存文件名白名单正则：前缀（与 core.js 的 imageCacheFilename 一致）+ 时间戳/序号 + 白名单扩展名 */
 const IMAGE_CACHE_NAME_RE = /^dsh-imgcache-[A-Za-z0-9._:-]+-\d+\.(png|jpe?g|gif|webp)$/i;
@@ -165,13 +167,18 @@ export interface BridgeMessageDeps {
   /** 打开外部链接（生产接 vscode.env.openExternal，返回是否成功） */
   openExternal(url: string): Thenable<boolean>;
   /** 打开文本文档/文件（生产接 vscode.open；接受路径字符串或 findFilesByName 返回的句柄） */
-  openTextDocument(target: FileTarget): Thenable<void>;
+  openTextDocument(target: FileTarget, request?: LocalFileRequest): Thenable<void>;
+  workspaceRoots?: string[];
+  registeredRoots?: () => Promise<string[]>;
   /** 弹用户可见提示（生产接 vscode.window.showWarningMessage，测试注入假实现以断言） */
   showWarning(msg: string): void;
   /** 工作区根目录（相对路径解析的兜底基准，生产由扩展入口注入） */
   workspaceRoot?: string;
-  /** 判断路径是否真实存在（生产接 vscode.workspace.fs.stat）；只有「确实不存在」才返回 false */
-  exists?: (path: string) => Thenable<boolean>;
+  /** 仅用于替换本地文件系统操作，授权策略始终由宿主执行。 */
+  localFs?: {
+    realpath(path: string): Promise<string>;
+    stat(path: string): Promise<{ isDirectory(): boolean; isFile(): boolean }>;
+  };
   /** 按文件名在工作区里查找（生产接 vscode.workspace.findFiles）——issue #43 的兜底用 */
   findFilesByName?: (name: string) => Thenable<FileTarget[]>;
   /** 写入图片缓存文件（生产接 node:fs/promises，产物 base64）——v0.3.0 图片降级用 */
@@ -186,8 +193,6 @@ export interface BridgeMessageDeps {
   readGitOriginal?: (path: string) => Thenable<string | null>;
   /** 用 VS Code 原生 diff 打开改动（after 由 workspaceRoot/path 指向的文件提供）—— 同上 */
   openDiff?: (args: { path: string; before: string; after?: string; name: string }) => Thenable<void>;
-  /** 判断路径是否目录（生产接 workspace.fs.stat；测试可注入） */
-  isDirectory?: (path: string) => Thenable<boolean>;
   /** 目录本身是 git 工作区根（嵌套仓库/子模块 gitlink）时返回最近提交摘要；否则 null */
   describeGitRepo?: (path: string) => Thenable<{ head: string; subject: string } | null>;
   /** 在 VS Code 资源管理器中显示/打开一个目录（点击对话里的文件夹路径；缺省时退回目录提示） */
@@ -232,6 +237,117 @@ function errSummary(err: unknown): string {
   return String(err);
 }
 
+function contains(root: string, target: string): boolean {
+  if (!validLocalPath(root) || !isAbsolute(root)) return false;
+  const rest = relative(root, target);
+  return !isAbsolute(rest) && rest !== '..' && !rest.startsWith('..' + sep);
+}
+
+class DirectoryTarget extends Error {
+  constructor(readonly path: string) { super(t('bridge.directory', { path })); }
+}
+
+// 只允许「目标本身不存在」触发旧版搜索，根失效或无法核实授权不能触发。
+class MissingTarget extends Error {}
+
+async function checkedPath(path: string, deps: BridgeMessageDeps, directory: boolean): Promise<string> {
+  if (!validLocalPath(path) || !isAbsolute(path)) throw new Error('无效的本地路径');
+  let root = deps.workspaceRoots?.find(candidate => contains(candidate, path));
+  if (!root && deps.registeredRoots) {
+    root = (await deps.registeredRoots()).find(candidate => contains(candidate, path));
+  }
+  if (!root) throw new Error('路径不在已打开或已登记的工作区内');
+  const fs = deps.localFs ?? { realpath, stat };
+  const base = await fs.realpath(root);
+  if (!validLocalPath(base) || !(await fs.stat(base)).isDirectory()) throw new Error('工作区根不是有效目录');
+  let target: string;
+  try {
+    target = await fs.realpath(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new MissingTarget(errSummary(err));
+    throw err;
+  }
+  if (!validLocalPath(target) || !contains(base, target)) throw new Error('真实路径越出工作区');
+  const info = await fs.stat(target);
+  if (directory) {
+    if (!info.isDirectory()) throw new Error('解析基准不是目录');
+  } else {
+    if (info.isDirectory()) throw new DirectoryTarget(target);
+    if (!info.isFile()) throw new Error('不是普通文件');
+  }
+  return target;
+}
+
+function checkedFile(path: string, deps: BridgeMessageDeps): Promise<string> {
+  return checkedPath(path, deps, false);
+}
+
+/** 删除 hunk 可独立还原。仅放宽文件不存在，不放宽根、目录联接或文件类型检查。 */
+async function checkedDiffTarget(path: string, diff: TextChangesDiff | undefined, deps: BridgeMessageDeps) {
+  try {
+    return { file: await checkedFile(path, deps) };
+  } catch (error) {
+    if (!(error instanceof MissingTarget) || diff?.kind !== 'text' || diff.before !== true || diff.after !== false
+      || !Array.isArray(diff.hunks) || diff.hunks.length === 0) throw error;
+    // realpath 的 ENOENT 也可能来自悬空链接。逐级找到仍存在的最近祖先，
+    // 只允许其为可信目录，不能跳过悬空链接或指向根外的父目录。
+    let ancestor = path;
+    for (;;) {
+      try {
+        await lstat(ancestor);
+        break;
+      } catch (err) {
+        const parent = dirname(ancestor);
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || parent === ancestor) throw err;
+        ancestor = parent;
+      }
+    }
+    if (ancestor === path) throw error;
+    await checkedPath(ancestor, deps, true);
+    const deleted = computeDiffSides(diff, null);
+    if (!deleted) throw error;
+    return { deleted };
+  }
+}
+
+type OpenMessage = Extract<PanelMessage, { type: 'bridgeOpenFile' }>;
+
+async function openLocalFile(msg: OpenMessage, deps: BridgeMessageDeps): Promise<void> {
+  if (msg.version !== undefined && (msg.version !== 2 || !validLocalRequest(msg)
+    || typeof msg.requestId !== 'string' || !msg.requestId)) throw new Error('无效的文件请求或位置参数');
+  if (!validLocalPath(msg.path) || (msg.cwd !== undefined && (!validLocalPath(msg.cwd) || !isAbsolute(msg.cwd)))) {
+    throw new Error('无效的本地路径');
+  }
+  const absolute = isAbsolute(msg.path);
+  if ((!absolute && /^[a-z]:/i.test(msg.path)) || (process.platform === 'win32' && msg.path.startsWith('/'))) {
+    throw new Error('路径与宿主平台不匹配');
+  }
+  const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
+  if (r.kind !== 'abs') {
+    const reason = !msg.version && msg.missReason ? '，会话目录不可用（' + msg.missReason + '）' : '';
+    throw new Error('无法解析路径（未打开文件夹' + reason + '）——请改用绝对路径，或在 VS Code 中打开该文件所在文件夹');
+  }
+  if (!absolute) await checkedPath(msg.cwd ?? deps.workspaceRoot!, deps, true);
+  let file: string;
+  try {
+    file = await checkedFile(r.path, deps);
+  } catch (err) {
+    // 仅 checkedFile 完成根授权和真实路径校验后才会返回目录目标。
+    if (err instanceof DirectoryTarget && deps.openDirectory) {
+      return deps.openDirectory(err.path);
+    }
+    if (!absolute && msg.version === undefined && deps.findFilesByName && err instanceof MissingTarget) {
+      return openByFileName(msg.path, r.path, deps);
+    }
+    throw err;
+  }
+  try {
+    await deps.openTextDocument(file, msg.version === 2 ? msg : undefined);
+  } catch (error) {
+    throw new Error(file + '（' + errSummary(error) + '）');
+  }
+}
+
 /** 展示用文本：字符串原样；句柄优先 fsPath，兜底 String()。 */
 function displayTarget(target: FileTarget): string {
   return typeof target === 'string' ? target : (target.fsPath ?? String(target));
@@ -261,7 +377,12 @@ async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeM
   }
   if (hits.length === 1) {
     try {
-      await deps.openTextDocument(hits[0]);
+      const hit = hits[0];
+      const path = typeof hit === 'string' ? hit : hit.fsPath;
+      if (!path) throw new Error('无法核实搜索结果路径');
+      const file = await checkedFile(path, deps);
+      // 保留 VS Code 原始 URI 的 scheme 和 authority，禁止将远端句柄转成本机 file URI。
+      await deps.openTextDocument(typeof hit === 'string' ? file : hit);
     } catch (err) {
       deps.showWarning(`无法打开文件：${displayTarget(hits[0])}（${errSummary(err)}）`);
     }
@@ -282,15 +403,14 @@ async function openByFileName(rawPath: string, joinedPath: string, deps: BridgeM
  */
 export function resolveBridgePath(raw: string, sessionCwd: string | undefined, workspaceRoot: string | undefined):
   { kind: 'abs'; path: string } | { kind: 'invalid' } {
-  // 路径形似 URL 一律拒绝（协议串）；Windows 盘符不属于协议，予以放行
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) && !/^[a-zA-Z]:[\\/]/.test(raw)) {
+  if (!validLocalPath(raw) || (sessionCwd !== undefined && (!validLocalPath(sessionCwd) || !isAbsolute(sessionCwd)))) {
     return { kind: 'invalid' };
   }
   // 绝对路径直接采用（跨平台：Windows 盘符与 POSIX / 开头都算绝对）
   if (isAbsolute(raw)) return { kind: 'abs', path: raw };
   // 相对路径：优先用会话 cwd，缺失时退回工作区根；两者都无则无法解析
   const base = sessionCwd ?? workspaceRoot;
-  if (base === undefined) return { kind: 'invalid' };
+  if (!validLocalPath(base) || !isAbsolute(base)) return { kind: 'invalid' };
   return { kind: 'abs', path: resolve(base, raw) };
 }
 
@@ -343,15 +463,13 @@ async function handleSnapshotTurn(
     if (file.diff === null || typeof file.diff !== 'object') continue;
     const r = resolveBridgePath(file.path, msg.cwd, deps.workspaceRoot);
     if (r.kind !== 'abs') continue;
-    let current: string | null = null;
-    if (deps.readFileText !== undefined) {
-      try {
-        current = await deps.readFileText(r.path);
-      } catch {
-        current = null;
-      }
+    let sides: ReturnType<typeof computeDiffSides>;
+    try {
+      const target = await checkedDiffTarget(r.path, file.diff, deps);
+      sides = target.deleted ? target.deleted : computeDiffSides(file.diff, await deps.readFileText?.(target.file) ?? null);
+    } catch {
+      continue;
     }
-    const sides = computeDiffSides(file.diff, current);
     if (sides === null) continue;
     if (sides.before === sides.after) continue; // 没有净改动：不收藏
     files.push({
@@ -472,7 +590,7 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
         const path = typeof snap.path === 'string' && snap.path !== '' ? snap.path : (r.kind === 'abs' ? r.path : msg.path);
         if (snap.before === snap.after) {
           try {
-            await deps.openTextDocument(path);
+            await deps.openTextDocument(await checkedFile(path, deps));
           } catch (err) {
             deps.showWarning(`无法打开文件：${path}（${errSummary(err)}）`);
             return;
@@ -488,15 +606,18 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
         return;
       }
     }
-    if (r.kind === 'abs' && deps.isDirectory !== undefined) {
-      let dir = false;
+    if (r.kind === 'abs') {
       try {
-        dir = await deps.isDirectory(r.path);
-      } catch {
-        dir = false;
-      }
-      if (dir) {
-        await warnDirectoryTarget(r.path, deps);
+        const target = await checkedDiffTarget(r.path, msg.diff, deps);
+        if (target.deleted) {
+          if (!deps.openDiff) throw new Error('无法显示已删除文件的差异');
+          await deps.openDiff({ path: r.path, ...target.deleted, name: basename(r.path) });
+          return;
+        }
+        r.path = target.file;
+      } catch (error) {
+        if (error instanceof DirectoryTarget) await warnDirectoryTarget(error.path, deps);
+        else deps.showWarning('无法打开改动：' + r.path + '（' + errSummary(error) + '）');
         return;
       }
     }
@@ -573,50 +694,16 @@ export async function handleBridgeMessage(msg: PanelMessage, deps: BridgeMessage
     return;
   }
   if (msg.type === 'bridgeOpenFile') {
-    const r = resolveBridgePath(msg.path, msg.cwd, deps.workspaceRoot);
-    if (r.kind === 'abs' && deps.isDirectory !== undefined) {
-      let dir = false;
-      try {
-        dir = await deps.isDirectory(r.path);
-      } catch {
-        dir = false;
-      }
-      if (dir) {
-        // 对话里的文件夹路径：不是文件，别报「cannot open as file」——在资源管理器里显示/打开该目录
-        if (deps.openDirectory !== undefined) {
-          try {
-            await deps.openDirectory(r.path);
-          } catch (err) {
-            deps.showWarning(`无法打开文件夹：${r.path}（${errSummary(err)}）`);
-          }
-        } else {
-          await warnDirectoryTarget(r.path, deps);
-        }
-        return;
-      }
+    let error: string | undefined;
+    try {
+      await openLocalFile(msg, deps);
+    } catch (err) {
+      error = '无法打开文件：' + msg.path + '（' + errSummary(err) + '）';
+      deps.showWarning(error);
     }
-    // 顺序很关键（issue #43）：先判原路径是否真实存在，存在就照旧打开——绝不能先按名字搜，
-    // 否则会话 cwd 里的真文件会被工作区里另一个同名文件顶掉。只有确实不存在时才退化为按名查找。
-    if (r.kind === 'abs' && deps.exists !== undefined && deps.findFilesByName !== undefined) {
-      if (!(await deps.exists(r.path))) {
-        await openByFileName(msg.path, r.path, deps);
-        return;
-      }
-    }
-    if (r.kind === 'abs') {
-      try {
-        // 打开文档可能因文件不存在/无权限等失败，捕获后给用户可见反馈而非未处理拒绝
-        await deps.openTextDocument(r.path);
-      } catch (err) {
-        // 文案内联固定提示（本模块纯逻辑，直接断言，与 Task 7 的 i18n 无关）
-        deps.showWarning(`无法打开文件：${r.path}（${errSummary(err)}）`);
-      }
-    } else {
-      // 路径无法解析（危险协议或缺少基准目录）：把「缺哪个基准」与出路一起说清楚。
-      // 相对路径（如 a.png）必须有基准：会话 cwd 或 VS Code 工作区根；两者都没有时只能提示改用绝对路径。
-      const reason = msg.missReason !== undefined ? `，会话目录不可用（${msg.missReason}）` : '';
-      const base = deps.workspaceRoot === undefined ? '未打开文件夹' : `工作区根 ${deps.workspaceRoot}`;
-      deps.showWarning(`无法解析路径：${msg.path}（${base}${reason}）——请改用绝对路径，或在 VS Code 中打开该文件所在文件夹`);
+    if (msg.version === 2) {
+      await deps.reply?.({ type: 'bridgeOpenFileAck', generation: msg.generation,
+        requestId: msg.requestId, ok: error === undefined, error });
     }
     return;
   }

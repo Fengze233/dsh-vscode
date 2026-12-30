@@ -13,6 +13,18 @@ export function anchorClickAction(url: string): 'open' | 'block' | 'ignore';
 /** 构造"打开外链"消息 */
 export function buildOpenExternalMessage(url: string): { kind: 'openExternal'; url: string };
 
+export interface LocalFileRequest {
+  path: string;
+  kind: 'file' | 'image';
+  sessionId?: string;
+  cwd?: string;
+  line?: number;
+  endLine?: number;
+  column?: number;
+}
+export function validLocalPath(path: unknown): path is string;
+export function validLocalRequest(request: unknown): request is LocalFileRequest;
+
 /** 构造"打开文件"消息（cwd 为会话工作目录，可选；无 cwd 时可携带 missReason 诊断） */
 export function buildOpenFileMessage(
   path: string,
@@ -274,4 +286,3 @@ export function resolveFetchUrl(input: unknown): string;
 
 /** 把 RPC 响应打包为携带指定 rpcId 的新 Response（降级重发响应交回 DSH 时统一请求-响应身份）；非 JSON/无 rpcId 时原样返回 */
 export function rewriteRpcId(response: unknown, rpcId: string): Promise<Response>;
-

@@ -96,7 +96,7 @@ function toManagerOptions(config: DshConfig): ManagerOptions {
     extraArgs: config.extraArgs,
     autoStart: config.autoStart,
     // 子进程工作目录兜底：按 dsh.workspaceRootIndex 解析工作区根目录，让 dsh web 以工作区为 cwd
-    cwd: resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], config.workspaceRootIndex),
+    cwd: resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], config.workspaceRootIndex, vscode.env.remoteName),
     executablePath: config.executablePath,
     openInBrowser: config.openInBrowser,
     timeoutMs: 3000,
@@ -777,6 +777,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean, restoreSessionOnLoad = true): PanelProviderUiOpts => ({
     authState: () => authSessionState,
+    hasAuthenticatedSession: () => manager?.getSnapshot().state === 'ready'
+      && !!getValidSession(serviceAuthority(), { fetchImpl: fetch, store: sessionStore })?.cookie,
     // 自动启动关闭时，失败/空闲页面提供「连接外部实例」入口（issue #61）
     autoStart: () => readConfig().config.autoStart,
     // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
@@ -873,9 +875,9 @@ export function activate(context: vscode.ExtensionContext): void {
   manager.setExitBehavior(!config.stopOnExit);
 
   // 工作区根目录解析：多根工作区按 dsh.workspaceRootIndex 取根（越界回退第一个）。
-  // 该 getter 仅用于 provider 的文件相对路径解析（openFile 的 workspaceRoot 兜底基准）。
+  // 同时供相对路径解析和工作区自动绑定使用，不传递虚拟文件系统路径。
   const workspaceRootGetter = (): string | undefined =>
-    resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], readConfig().config.workspaceRootIndex);
+    resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], readConfig().config.workspaceRootIndex, vscode.env.remoteName);
   /**
    * 工作区绑定 getter 工厂（v0.5.1）：带日志，便于排查「请求到底发没发」。
    *

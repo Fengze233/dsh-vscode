@@ -1,5 +1,5 @@
 // test/panel/provider.test.ts — 面板 provider 的重渲染入口与消息路由
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { DshPanelProvider, selectChatTarget } from '../../src/panel/provider';
 import { initI18n, t } from '../../src/i18n';
@@ -29,7 +29,10 @@ function fakeView() {
       cspSource: 'vscode-webview:',
       html: '',
       postMessage: (m: unknown) => posted.push(m),
-      onDidReceiveMessage: (cb: (msg: unknown) => void) => received.push(cb),
+      onDidReceiveMessage: (cb: (msg: unknown) => void) => {
+        received.push(cb);
+        return { dispose: () => { received.splice(received.indexOf(cb), 1); } };
+      },
     },
     received,
     posted,
@@ -109,6 +112,178 @@ test('stopping 状态的面板显示「正在停止」而不是「正在启动�
 // issue #33：交付物（图片/PDF/未知二进制）必须用 vscode.open 打开。
 // 锁定的是 provider 里真实装配的依赖实现，而不是测试自造的替身——
 // 否则「打开方式」这条契约（showTextDocument vs vscode.open）测不到。
+test('精确文本定位按文档行数和行长截断，图片和归档交给 vscode.open', async t => {
+  const shown: unknown[] = [];
+  const commands: unknown[] = [];
+  const lines = ['hello', 'a', 'end'];
+  let reads = 0;
+  t.mock.method(vscodeStub.workspace, 'openTextDocument', async () => {
+    reads++;
+    return { lineCount: lines.length, lineAt: (i: number) => ({ text: lines[i] }) };
+  });
+  t.mock.method(vscodeStub.window, 'showTextDocument', async () => ({
+    revealRange: (range: unknown) => shown.push(range),
+  }));
+  t.mock.method(vscodeStub.commands, 'executeCommand', async (cmd: string) => { commands.push(cmd); });
+  const provider = new DshPanelProvider(fakeManager() as never);
+  const deps = Reflect.get(provider, 'bridgeDeps').call(provider);
+  for (const pos of [{ line: 2 }, { line: 1, column: 3 }, { line: 99, column: 999 },
+    { line: 1, endLine: 2 }, { line: 2, endLine: 999 }]) {
+    await deps.openTextDocument('task.ts', { kind: 'file', ...pos });
+  }
+  const Selection = vscodeStub.Selection;
+  assert.deepEqual(shown, [new Selection(1, 0, 1, 0), new Selection(0, 2, 0, 2),
+    new Selection(2, 3, 2, 3), new Selection(0, 0, 1, 1), new Selection(1, 0, 2, 3)]);
+  for (const name of ['image', 'pic.PNG', 'bundle.tgz', 'bundle.zip']) {
+    await deps.openTextDocument(name, { line: 2, kind: name === 'image' ? 'image' : 'file' });
+  }
+  await deps.openTextDocument('icon.svg', { kind: 'image', line: 3 });
+  await deps.openTextDocument('icon.svg', { kind: 'file' });
+  await deps.openTextDocument('icon.svg', { kind: 'file', line: 3 });
+  assert.deepEqual(shown[5], new Selection(2, 0, 2, 0));
+  assert.equal(reads, 6);
+  assert.deepEqual(commands, Array(6).fill('vscode.open'));
+});
+
+test('showTextDocument 等待期间面板重载，旧请求不能滚动或修改选区', async t => {
+  const provider = new DshPanelProvider(fakeManager() as never);
+  const deps = Reflect.get(provider, 'bridgeDeps').call(provider);
+  const editor = { selection: null, revealRange: () => assert.fail('stale reveal') };
+  t.mock.method(vscodeStub.workspace, 'openTextDocument', async () => ({
+    lineCount: 1, lineAt: () => ({ text: 'x' }),
+  }));
+  t.mock.method(vscodeStub.window, 'showTextDocument', async () => {
+    Reflect.set(provider, 'openGeneration', 'new');
+    return editor;
+  });
+  await assert.rejects(deps.openTextDocument('x.ts', { line: 1, kind: 'file' }), /重载/);
+  assert.equal(editor.selection, null);
+});
+
+test('虚拟工作区的解析基准不能授予本机路径权限', () => {
+  const workspace = vscodeStub.workspace;
+  Reflect.set(workspace, 'workspaceFolders', [{ uri: { scheme: 'memfs', fsPath: process.cwd() } }]);
+  try {
+    const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined, () => process.cwd());
+    const deps = Reflect.get(provider, 'bridgeDeps').call(provider);
+    assert.equal(deps.workspaceRoot, process.cwd());
+    assert.deepEqual(deps.workspaceRoots, []);
+  } finally {
+    Reflect.deleteProperty(workspace, 'workspaceFolders');
+  }
+});
+
+test('旧入口保留当前远端文件的 URI，排除虚拟文件和其他远端', async () => {
+  const folder = { uri: { scheme: 'vscode-remote', authority: 'ssh-remote+host', fsPath: '/repo' } };
+  const remote = { ...folder.uri, fsPath: '/repo/a.ts' };
+  const workspace = vscodeStub.workspace;
+  const previous = vscodeStub.env.remoteName;
+  Reflect.set(vscodeStub.env, 'remoteName', 'ssh-remote');
+  Reflect.set(workspace, 'workspaceFolders', [folder]);
+  Reflect.set(workspace, 'getWorkspaceFolder', () => folder);
+  Reflect.set(workspace, 'findFiles', async () => [
+    remote, { ...remote, scheme: 'memfs' }, { ...remote, authority: 'ssh-remote+other' },
+  ]);
+  try {
+    const provider = new DshPanelProvider(fakeManager() as never);
+    const deps = Reflect.get(provider, 'bridgeDeps').call(provider);
+    assert.deepEqual(deps.workspaceRoots, ['/repo']);
+    const hits = await deps.findFilesByName('a.ts');
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0], remote);
+  } finally {
+    Reflect.set(vscodeStub.env, 'remoteName', previous);
+    for (const key of ['workspaceFolders', 'getWorkspaceFolder', 'findFiles']) Reflect.deleteProperty(workspace, key);
+  }
+});
+
+test('宿主在重载和解绑时撤销握手，过期 ACK 不能重新授权', () => {
+  const provider = new DshPanelProvider(fakeManager() as never);
+  const view = fakeView();
+  provider.resolveWebview(view.webview as never);
+  provider.resolveWebview(view.webview as never);
+  assert.equal(view.received.length, 1);
+  const token = Reflect.get(provider, 'bridgeToken');
+  const ack = { type: 'bridgeAck', generation: token + ':0', ok: true };
+  view.fire(ack);
+  assert.equal(Reflect.get(provider, 'openGeneration'), ack.generation);
+  view.fire({ type: 'bridgeReset', generation: token + ':1' });
+  view.fire(ack);
+  assert.equal(Reflect.get(provider, 'openGeneration'), undefined);
+  view.fire({ ...ack, generation: token + ':1' });
+  assert.equal(Reflect.get(provider, 'openGeneration'), token + ':1');
+  provider.detach(view.webview as never);
+  assert.equal(view.received.length, 0);
+  view.fire({ ...ack, generation: token + ':1' });
+  assert.equal(Reflect.get(provider, 'openGeneration'), undefined);
+});
+
+test('跨根仅向本机认证代理查询登记目录且禁止重定向', async t => {
+  const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, { frameBaseOverride: () => 'http://127.0.0.1:4999',
+      authState: () => 'ok', hasAuthenticatedSession: () => true });
+  t.mock.method(globalThis, 'fetch', async (url: URL, opts: { redirect: string }) => {
+    assert.equal(url.href, 'http://127.0.0.1:4999/api/vscode.workspaces');
+    assert.equal(opts.redirect, 'error');
+    return Response.json({ roots: ['/agents', null] });
+  });
+  assert.deepEqual(await Reflect.get(provider, 'bridgeDeps').call(provider).registeredRoots(), ['/agents']);
+});
+
+test('无认证代理、无有效会话、401/403 或请求中登出均不扩展根', async t => {
+  let session = false;
+  let proxy: string | null = null;
+  let state: 'needed' | 'ok' = 'needed';
+  let status = 401;
+  let calls = 0;
+  const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, { frameBaseOverride: () => proxy,
+      authState: () => state, hasAuthenticatedSession: () => session });
+  const roots = () => Reflect.get(provider, 'bridgeDeps').call(provider).registeredRoots();
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (status === 200) session = false;
+    return Response.json({ roots: [process.cwd()] }, { status });
+  });
+  state = 'ok';
+  session = true;
+  assert.deepEqual(await roots(), []);
+  proxy = 'http://127.0.0.1:4999';
+  session = false;
+  assert.deepEqual(await roots(), []);
+  session = true;
+  state = 'needed';
+  assert.deepEqual(await roots(), []);
+  assert.equal(calls, 0);
+  state = 'ok';
+  await assert.rejects(roots(), /401/);
+  status = 403;
+  await assert.rejects(roots(), /403/);
+  status = 200;
+  assert.deepEqual(await roots(), []);
+});
+
+test('授权目录在工作区内定位，在工作区外交给系统，重载后拒绝旧请求', async t => {
+  const calls: string[] = [];
+  Reflect.set(vscodeStub.workspace, 'getWorkspaceFolder', (uri: { fsPath: string }) =>
+    uri.fsPath === 'inside' ? {} : undefined);
+  t.after(() => { Reflect.deleteProperty(vscodeStub.workspace, 'getWorkspaceFolder'); });
+  t.mock.method(vscodeStub.commands, 'executeCommand', async (command: string, uri: { fsPath: string }) => {
+    calls.push(command + ' ' + uri.fsPath);
+  });
+  t.mock.method(vscodeStub.env, 'openExternal', async (uri: { fsPath: string }) => {
+    calls.push('external ' + uri.fsPath);
+    return true;
+  });
+  const provider = new DshPanelProvider(fakeManager() as never);
+  const deps = Reflect.get(provider, 'bridgeDeps').call(provider);
+  await deps.openDirectory('inside');
+  await deps.openDirectory('registered');
+  Reflect.set(provider, 'openGeneration', 'new');
+  await assert.rejects(deps.openDirectory('inside'), /重载/);
+  assert.deepEqual(calls, ['revealInExplorer inside', 'external registered']);
+});
+
 test('bridgeDeps 的 openTextDocument 走 vscode.open（支持二进制交付物）', async (t) => {
   const executed: unknown[][] = [];
   const shownText: string[] = [];
@@ -184,7 +359,36 @@ test('insertMentions 下发插入请求，页面回执后返回 true', async () 
   });
 });
 
-test('新标签页只在绑定完成前请求绑定工作区，回执后重渲染不再请求', () => {
+function useWorkspace(t: TestContext, scheme = 'file') {
+  Reflect.set(vscodeStub.workspace, 'workspaceFolders', [{ uri: { scheme, fsPath: '/proj' } }]);
+  t.after(() => { Reflect.deleteProperty(vscodeStub.workspace, 'workspaceFolders'); });
+}
+
+test('仅虚拟工作区时即使 getter 请求自动绑定，hello 也不下发该路径', t => {
+  useWorkspace(t, 'memfs');
+  const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined,
+    () => '/proj', () => true, undefined, undefined, undefined, { bootstrapWorkspace: () => true });
+  const view = fakeView();
+  provider.resolveWebview(view.webview as never);
+  assert.ok(view.webview.html.includes('const WORKSPACE_ROOT = "";'));
+  assert.ok(view.webview.html.includes('const BOOTSTRAP_WORKSPACE = false;'));
+  assert.ok(!view.webview.html.includes('/proj'));
+});
+
+test('恢复上次对话时保留工作区根并跳过空白会话绑定', t => {
+  useWorkspace(t);
+  const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined,
+    () => '/proj', () => true, undefined, undefined, undefined,
+    { bootstrapWorkspace: () => true, lastSessionId: () => 'previous' });
+  const view = fakeView();
+  provider.resolveWebview(view.webview as never);
+  assert.ok(view.webview.html.includes('const WORKSPACE_ROOT = "/proj";'));
+  assert.ok(view.webview.html.includes('const RESTORE_SESSION_ID = "previous";'));
+  assert.ok(view.webview.html.includes('const BOOTSTRAP_WORKSPACE = false;'));
+});
+
+test('新标签页只在绑定完成前请求绑定工作区，回执后重渲染不再请求', t => {
+  useWorkspace(t);
   let ackResult: { ok: boolean; reason?: string } | null = null;
   const provider = new DshPanelProvider(
     fakeManager() as never,
@@ -209,7 +413,8 @@ test('新标签页只在绑定完成前请求绑定工作区，回执后重渲�
   assert.ok(view.webview.html.includes('const BOOTSTRAP_WORKSPACE = false;'), '回执后不得再触发');
 });
 
-test('侧边栏视图重建后可以再次绑定工作区（新页面重新获得一次机会）', () => {
+test('侧边栏视图重建后可以再次绑定工作区（新页面重新获得一次机会）', t => {
+  useWorkspace(t);
   const provider = new DshPanelProvider(
     fakeManager() as never,
     undefined, undefined,
@@ -230,7 +435,8 @@ test('侧边栏视图重建后可以再次绑定工作区（新页面重新获�
   assert.ok(second.webview.html.includes('const BOOTSTRAP_WORKSPACE = true;'), '新页面应再次请求绑定');
 });
 
-test('绑定进行中时「添加到对话」先等回执，避免把引用写进即将切走的会话', async () => {
+test('绑定进行中时「添加到对话」先等回执，避免把引用写进即将切走的会话', async t => {
+  useWorkspace(t);
   const provider = new DshPanelProvider(
     fakeManager() as never,
     undefined, undefined,

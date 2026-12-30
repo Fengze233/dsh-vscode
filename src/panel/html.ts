@@ -1,5 +1,6 @@
 // src/panel/html.ts — 面板占位页模板（纯函数、无逻辑、不依赖 vscode）
 import { t as translate, type MsgKey } from '../i18n';
+import type { LocalFileRequest } from '../../bridge-client/lib/core.js';
 
 /** 翻译函数签名（把 i18n.t 传入模板） */
 export type T = (key: MsgKey, vars?: Record<string, string | number>) => string;
@@ -52,7 +53,9 @@ export type PanelMessage =
   | { type: 'copyUrl' }
   | { type: 'showLogs' }
   | { type: 'bridgeOpenExternal'; url: string }
-  | { type: 'bridgeOpenFile'; path: string; cwd?: string; missReason?: string }
+  | { type: 'bridgeOpenFile'; version?: undefined; generation?: string; path: string; cwd?: string; missReason?: string }
+  | ({ type: 'bridgeOpenFile'; version: 2; generation: string; requestId: string } & LocalFileRequest)
+  | { type: 'bridgeOpenFileAck'; generation: string; requestId: string; ok: boolean; error?: string }
   /** 对话图片：桥接在 iframe 内读成 data URL 后上送，扩展写入缓存并用 VS Code 图片预览打开 */
   | { type: 'bridgeOpenImage'; dataUrl: string; name?: string; alt?: string }
   | { type: 'bridgeImageOpenFailed'; message: string }
@@ -85,7 +88,8 @@ export type PanelMessage =
   | { type: 'bridgeCopyText'; text: string; requestId: string }
   | { type: 'bridgeReadText'; requestId: string }
   | { type: 'bridgeReadTextAck'; requestId: string; ok: boolean; text?: string }
-  | { type: 'bridgeAck'; ok: boolean; version?: string }
+  | { type: 'bridgeAck'; ok: boolean; version?: string; generation?: string }
+  | { type: 'bridgeReset'; generation: string }
   | { type: 'openSettings' }
   | { type: 'bridgeSaveImage'; requestId: string; name: string; dataB64: string; sessionCwd?: string }
   | { type: 'bridgeSaveImageAck'; requestId: string; ok: boolean; path?: string }
@@ -249,7 +253,11 @@ if (iframeEl) {
   const BOOTSTRAP_WORKSPACE = ${bootstrapWorkspace ? 'true' : 'false'};
   // Reload Window 后恢复上次对话：扩展持久化的最近活跃会话 id（空串 = 不恢复 / 走原来的行为）。
   const RESTORE_SESSION_ID = ${JSON.stringify(restoreSessionId).replace(/</g, '\\u003c')};
+  let workspaceBootstrapDone = false; // 绑定属于面板，不随 iframe 握手代次重置
   let bridgeAcked = false;
+  let epoch = 0;
+  let generation = TOKEN + ':' + epoch;
+  let exactOpen = false;
   // 焦点环：DSH iframe 自己上报「是否持有键盘焦点」（iframeFocus），这里只切换浮层可见性（纯视觉）。
   // 外层文档无法读取跨源 iframe 内部焦点；iframe 的 window focus/blur 与 document.hasFocus() 才准确。
   const frameRingEl = document.querySelector('.frame-ring');
@@ -257,24 +265,31 @@ if (iframeEl) {
     if (frameRingEl) frameRingEl.classList.toggle('visible', focused === true);
   }
   // iframe 重载后旧焦点状态作废，等待桥接重新上报（用 onload：不碰 hello 重试循环的 load 依赖约束）
-  iframeEl.onload = () => setFrameFocus(false);
+  function resetHandshake() {
+    setFrameFocus(false);
+    generation = TOKEN + ':' + (++epoch);
+    bridgeAcked = exactOpen = false;
+    vscode.postMessage({ type: 'bridgeReset', generation });
+    startHandshake();
+  }
+  iframeEl.onload = resetHandshake;
   // 发送目标判定：DSH 页面装在 vscode-webview 的 service worker 里，若它重写了 iframe 的
   // 真实 origin（remote 实测 e.origin 回流为 vscode-webview://<uuid>），用 iframe.src 推导的
   // origin 作 targetOrigin 会让 postMessage 直接抛错（61 次 hello 一条都发不出去，见 issue #13）。
-  // 因此下行一律 '*'：接收窗口已用 iframeEl.contentWindow 锁定，hello 自身带 token 防伪，
-  // 恶意页面拿不到 token 不会回 ack；上行则保留来源校验（见 isAllowedBridgeOrigin）。
+  // 下行锁定 iframe 窗口；上行仍必须核实来源。token 只标识当前渲染代次。
   // 顺带兼容「host 从 127.0.0.1 换成 localhost」等 loopback 等价变体。
   function isAllowedBridgeOrigin(o) {
-    if (typeof o !== 'string') return false;
+    if (typeof o !== 'string' || !o || o === 'null') return false;
     if (o === ALLOWED_ORIGIN) return true;
     // webview SW 重写后的载体 origin（remote 场景实测；source 已限定为本 iframe，可接受）
-    if (o.startsWith('vscode-webview://')) return true;
+    if (o === window.location.origin && window.location.protocol === 'vscode-webview:') return true;
     // 127.0.0.1 / localhost 同端口互换（隧道/WSL 场景 host 替换后 src 与回流 origin 可能不同）
     try {
       const a = new URL(ALLOWED_ORIGIN);
       const b = new URL(o);
-      const loopback = (h) => h === '127.0.0.1' || h === 'localhost' || h === '::1';
-      return loopback(a.hostname) && loopback(b.hostname) && a.port === b.port;
+      const loopback = (h) => h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+      return b.origin === o && a.protocol === b.protocol && a.port === b.port
+        && loopback(a.hostname) && loopback(b.hostname);
     } catch {
       return false;
     }
@@ -282,6 +297,13 @@ if (iframeEl) {
   window.addEventListener('message', (e) => {
     const d = e.data;
     // —— 下行：扩展宿主回执（vscode.webview.postMessage 投递），转发给 iframe ——
+    if (d && d.type === 'bridgeOpenFileAck') {
+      if ((e.source === window || e.source === null) && exactOpen && d.generation === generation) {
+        iframeEl.contentWindow.postMessage({ kind: 'openFileAck', generation,
+          requestId: d.requestId, ok: d.ok, error: d.error }, '*');
+      }
+      return;
+    }
     if (d && d.type === 'bridgeCopyTextAck' && typeof d.requestId === 'string' && typeof d.ok === 'boolean') {
       iframeEl.contentWindow.postMessage({ kind: 'copyTextAck', requestId: d.requestId, ok: d.ok }, '*');
       return;
@@ -347,6 +369,10 @@ if (iframeEl) {
     }
     // —— 上行：iframe 发来的消息，source + origin 双重校验 ——
     if (e.source !== iframeEl.contentWindow || !isAllowedBridgeOrigin(e.origin)) return;
+    if (d && d.kind === 'bridgeReady') {
+      resetHandshake();
+      return;
+    }
     // 键盘焦点环：DSH iframe 上报自己是否持有焦点（纯视觉，不转发给扩展宿主）
     if (d && d.kind === 'iframeFocus' && typeof d.focused === 'boolean') {
       setFrameFocus(d.focused);
@@ -357,11 +383,14 @@ if (iframeEl) {
       vscode.postMessage({ type: 'bridgeActiveSession', sessionId: d.sessionId });
       return;
     }
-    // 握手回执：统一形状 { kind:'bridgeAck', ok }（不带 token 字段），只读 ok
+    // 旧版客户端回执不带代次，只能使用旧版消息。
     if (d && d.kind === 'bridgeAck') {
-      bridgeAcked = true;
+      if (d.generation !== undefined && d.generation !== generation) return;
+      if (exactOpen && d.generation === undefined) return;
+      bridgeAcked = d.ok === true;
+      exactOpen = bridgeAcked && d.generation === generation;
       vscode.postMessage({
-        type: 'bridgeAck',
+        type: 'bridgeAck', generation,
         ok: d.ok === true,
         ...(typeof d.version === 'string' ? { version: d.version } : {}),
       });
@@ -380,12 +409,17 @@ if (iframeEl) {
     // v0.5.1：工作区绑定完成回执（成功/降级都算完成）：扩展侧据此停止在重渲染时重发绑定请求，
     // 失败原因一并带回，供 DSH: 复制日志 直接排查
     if (d && d.kind === 'workspaceBootstrapAck') {
+      if (!BOOTSTRAP_WORKSPACE || workspaceBootstrapDone || typeof d.ok !== 'boolean') return;
+      workspaceBootstrapDone = true;
       vscode.postMessage({
         type: 'bridgeWorkspaceBootstrapAck',
         ok: d.ok === true,
         ...(typeof d.reason === 'string' ? { reason: d.reason } : {}),
       });
       return;
+    }
+    if (d && ['openFile', 'openDiff', 'openExternal', 'openImage', 'imageOpenFailed'].includes(d.kind)) {
+      if (!bridgeAcked || ((exactOpen || d.generation !== undefined) && d.generation !== generation)) return;
     }
     // 对话图片：桥接把 blob/data URL 读成 data URL 上送 → 扩展在 VS Code 图片预览里打开
     if (d && d.kind === 'openImage' && typeof d.dataUrl === 'string') {
@@ -404,9 +438,16 @@ if (iframeEl) {
     // 打开外链：转发给扩展 → vscode.env.openExternal
     if (d && d.kind === 'openExternal' && typeof d.url === 'string') { vscode.postMessage({ type: 'bridgeOpenExternal', url: d.url }); return; }
     // 打开文件：转发给扩展 → showTextDocument（携带可选 cwd）
+    if (d && d.kind === 'openFile' && d.version !== undefined) {
+      if (!exactOpen || d.version !== 2 || d.generation !== generation || typeof d.requestId !== 'string') return;
+      const { path, kind, sessionId, cwd, line, endLine, column } = d.request || {};
+      vscode.postMessage({ type: 'bridgeOpenFile', version: 2, generation, requestId: d.requestId,
+        path, kind, sessionId, cwd, line, endLine, column });
+      return;
+    }
     if (d && d.kind === 'openFile' && typeof d.path === 'string') {
       vscode.postMessage({
-        type: 'bridgeOpenFile', path: d.path,
+        type: 'bridgeOpenFile', generation, path: d.path,
         cwd: typeof d.cwd === 'string' ? d.cwd : undefined,
         missReason: typeof d.missReason === 'string' ? d.missReason : undefined,
       });
@@ -492,17 +533,25 @@ if (iframeEl) {
     if (!bridgeAcked && iframeEl.contentWindow) {
       iframeEl.contentWindow.postMessage({
         kind: 'bridgeHello', token: TOKEN, imageFallback: IMAGE_FALLBACK,
-        workspaceRoot: WORKSPACE_ROOT, bootstrapWorkspace: BOOTSTRAP_WORKSPACE,
+        generation, exactOpenFile: 1,
+        workspaceRoot: WORKSPACE_ROOT, bootstrapWorkspace: BOOTSTRAP_WORKSPACE && !workspaceBootstrapDone,
         restoreSessionId: RESTORE_SESSION_ID,
       }, '*');
     }
   };
-  sendHello();
-  const helloRetry = setInterval(() => {
-    helloAttempts += 1;
-    if (bridgeAcked || helloAttempts > 60) { clearInterval(helloRetry); return; }
+  let timer;
+  function startHandshake() {
+    clearInterval(timer);
+    helloAttempts = 0;
     sendHello();
-  }, 250);
+    const helloRetry = setInterval(() => {
+      helloAttempts += 1;
+      if (bridgeAcked || helloAttempts > 60) { clearInterval(helloRetry); return; }
+      sendHello();
+    }, 250);
+    timer = helloRetry;
+  }
+  startHandshake();
 }`;
 }
 

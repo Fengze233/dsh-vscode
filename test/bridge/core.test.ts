@@ -7,6 +7,7 @@ import {
   buildOpenExternalMessage,
   buildOpenDiffMessage,
   buildOpenFileMessage,
+  validLocalRequest,
   cwdMissReason,
   resolveSessionCwd,
   resolveCurrentSessionId,
@@ -31,6 +32,23 @@ import {
   workspaceListsReady,
   buildWorkspaceBootstrapAck,
 } from '../../bridge-client/lib/core.js';
+
+test('精确请求只接受普通本地路径和合法的 1-based 位置', () => {
+  const file = { kind: 'file', path: 'D:\\agents\\a b.ts' };
+  for (const extra of [{}, { line: 1 }, { line: 1, column: 2 }, { line: 2, endLine: 2 }]) {
+    assert.ok(validLocalRequest({ ...file, ...extra }));
+  }
+  for (const extra of [{ kind: 'url' }, { cwd: 'relative' }, { sessionId: '' }, { column: 1 },
+    { endLine: 1 }, { line: 0 }, { line: 1.5 }, { line: 2, endLine: 1 }, { line: 1, column: -1 },
+    { line: 1, endLine: 1, column: 1 }, { line: Number.MAX_SAFE_INTEGER + 1 }]) {
+    assert.equal(validLocalRequest({ ...file, ...extra }), false);
+  }
+  for (const path of ['', ' ', '../a', 'd:/a/../b', 'file:///tmp/a', 'https://x', 'x:a', 'a:b:c',
+    'a\nb', '\\\\server\\x', '//server/share', '\\\\?\\C:\\x', '\\\\.\\C:\\x', 'C:\\file:ads']) {
+    assert.equal(validLocalRequest({ path, kind: 'image' }), false, path);
+  }
+  assert.equal(anchorClickAction('file:///tmp/a'), 'block');
+});
 
 /** 构造最小按钮替身（只实现 resolveFileEntryPath 需要的接口） */
 function fakeBtn(attrs: { title?: string; 'aria-label'?: string; text?: string; haspopup?: boolean }) {

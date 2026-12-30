@@ -21,6 +21,24 @@ function readIndexSource(): string {
   return readFileSync(join(process.cwd(), 'bridge-client', 'lib', 'index.js'), 'utf8');
 }
 
+test('连接鉴权内的只读路由只返回当前登记的工作区根', async () => {
+  const rows = [{ path: '/agents', title: 'private' }];
+  let route: any;
+  plugin({ inject(deps: string[], mount: (scope: unknown) => void) {
+    if (!deps.includes('connection')) return;
+    mount({
+      workspaceRegistry: { list: () => rows },
+      connection: { fetch: { register(value: unknown) { route = value; } } },
+      effect: (register: () => void) => register(),
+    });
+  } });
+  assert.equal(route.path, '/api/vscode.workspaces');
+  assert.deepEqual(route.methods, ['GET']);
+  assert.deepEqual(await (await route.fetch()).json(), { roots: ['/agents'] });
+  rows.pop();
+  assert.deepEqual(await (await route.fetch()).json(), { roots: [] });
+});
+
 test('index.js 零外部依赖：只允许 node:* 内置 import，不含 require/动态 import/外部 re-export', () => {
   const code = readIndexSource();
   // 移除注释后再做文本检测（注释里的「不得 import」说明文字不算依赖）
@@ -62,6 +80,7 @@ test('index.js host 插件：entry-url 事件把 dsh web 启动网址写入按�
     };
     plugin({
       inject: (deps: string[], fn: (ctx: typeof webCtx) => void): void => {
+        if (deps.includes('workspaceRegistry')) return;
         assert.deepEqual(deps, ['webServer']);
         fn(webCtx);
       },

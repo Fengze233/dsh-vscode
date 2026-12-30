@@ -26,12 +26,13 @@ export function normalizeText(text: string): string {
   return text.replace(/\r\n/g, '\n');
 }
 
-function isHunk(value: unknown): value is DiffHunk {
+function isHunk(value: unknown, remaining: number): value is DiffHunk {
   if (value === null || typeof value !== 'object') return false;
   const hunk = value as Partial<DiffHunk>;
   if (!Number.isInteger(hunk.oldStart) || !Number.isInteger(hunk.oldLines)
     || !Number.isInteger(hunk.newStart) || !Number.isInteger(hunk.newLines)) return false;
-  return Array.isArray(hunk.lines) && hunk.lines.every((line) => typeof line === 'string' && /^[ +-]/.test(line));
+  return Array.isArray(hunk.lines) && hunk.lines.length <= remaining
+    && hunk.lines.every((line) => typeof line === 'string' && /^[ +-]/.test(line));
 }
 
 /**
@@ -82,13 +83,16 @@ export function hunkBeforeText(hunks: DiffHunk[]): string | null {
   const out: string[] = [];
   let expectedStart = 1;
   for (const hunk of hunks) {
-    if (hunk.oldStart !== expectedStart) return null;
+    if (hunk.oldStart !== expectedStart || !Number.isInteger(hunk.oldLines) || hunk.oldLines < 0
+      || out.length + hunk.oldLines > MAX_DIFF_LINES) return null;
+    const end = out.length + hunk.oldLines;
     for (const line of hunk.lines) {
       const kind = line[0];
       if (kind === '+') continue;
-      if (kind === ' ' || kind === '-') out.push(line.slice(1));
-      else return null;
+      if ((kind !== ' ' && kind !== '-') || out.length >= end) return null;
+      out.push(line.slice(1));
     }
+    if (out.length !== end) return null;
     expectedStart += hunk.oldLines;
   }
   return out.length === 0 ? null : out.join('\n');
@@ -107,10 +111,12 @@ export function computeDiffSides(
 ): { before: string; after: string } | null {
   if (diff === null || typeof diff !== 'object') return null;
   if (typeof diff.before !== 'boolean' || typeof diff.after !== 'boolean') return null;
-  if (!Array.isArray(diff.hunks) || diff.hunks.length === 0) return null;
-  if (!diff.hunks.every(isHunk)) return null;
-  const totalLines = diff.hunks.reduce((total, hunk) => total + hunk.lines.length, 0);
-  if (totalLines > MAX_DIFF_LINES) return null;
+  if (!Array.isArray(diff.hunks) || diff.hunks.length === 0 || diff.hunks.length > MAX_DIFF_LINES) return null;
+  let remaining = MAX_DIFF_LINES;
+  for (const hunk of diff.hunks) {
+    if (!isHunk(hunk, remaining)) return null;
+    remaining -= hunk.lines.length;
+  }
 
   // 本轮新增：改前是一张白纸
   if (diff.before === false && diff.after === true) {
