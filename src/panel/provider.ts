@@ -216,22 +216,26 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
+    const webview = view.webview;
     this.sidebarView = view;
     this.surfaceVisible = view.visible !== false;
     if (typeof view.onDidChangeVisibility === 'function') {
       view.onDidChangeVisibility(() => {
+        if (this.sidebarView !== view || this.webview !== webview) return;
         this.surfaceVisible = view.visible === true;
         if (this.surfaceVisible) this.markActive();
       });
     }
     if (typeof view.onDidDispose === 'function') {
       view.onDidDispose(() => {
-        if (this.sidebarView === view) this.sidebarView = null;
+        if (this.sidebarView !== view || this.webview !== webview) return;
+        this.sidebarView = null;
         this.surfaceVisible = false;
+        this.detach(webview);
       });
     }
     if (this.surfaceVisible) this.markActive();
-    this.resolveWebview(view.webview);
+    this.resolveWebview(webview);
   }
 
   /**
@@ -297,13 +301,14 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     void this.manager.ensureRunning();
   }
 
-  /** 解绑 webview（编辑区面板关闭时调用）：防止向已销毁的宿主渲染或投递消息 */
+  /** 只解绑当前宿主，保留 provider 的服务订阅供侧栏重建。 */
   detach(webview: vscode.Webview): void {
     if (this.webview === webview) {
       this.messageSubscription?.dispose();
       this.messageSubscription = undefined;
       this.openGeneration = undefined;
       this.webview = null;
+      this.resetWorkspaceBootstrap();
     }
   }
 
@@ -634,6 +639,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       // 回执：由顶层握手脚本转发回 iframe（saveImageAck / deleteImagesAck）。
       // 宿主可能已被销毁（关闭编辑区标签页与桥接回执的竞态），投递失败不应冒到用户面前。
       reply: async (m) => {
+        if (m.type === 'bridgeOpenFileAck' && generation !== this.openGeneration) return;
         try {
           await this.webview?.postMessage(m);
         } catch {

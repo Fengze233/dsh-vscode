@@ -3,7 +3,7 @@
 // 该函数是 spawn cwd 兜底（dsh web 进程工作目录）的基础能力，纯函数无副作用，直接注入假数据验证。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveWorkspaceRoot } from '../src/workspaceRoot';
+import { resolveLastSessionKey, resolveWorkspaceRoot } from '../src/workspaceRoot';
 
 test('resolveWorkspaceRoot 按索引取根', () => {
   const folders = [{ uri: { scheme: 'file', fsPath: '/a' } }, { uri: { scheme: 'file', fsPath: '/b' } }];
@@ -37,4 +37,20 @@ test('远端类型必须完整匹配，拒绝混合类型、相似前缀和缺�
   }
   assert.equal(resolveWorkspaceRoot(folders, 1, 'wsl'), '/repo1');
   assert.equal(resolveWorkspaceRoot(folders, folders.length, 'ssh-remote'), '/repo0');
+});
+
+test('会话键仅为空窗口保留空后缀，虚拟根和不匹配的远端跳过读写', () => {
+  const folders = [
+    { uri: { scheme: 'file', fsPath: '/local' } },
+    { uri: { scheme: 'memfs', authority: 'a', fsPath: '/local' } },
+    { uri: { scheme: 'memfs', authority: 'b', fsPath: '/local' } },
+    { uri: { scheme: 'vscode-remote', authority: 'ssh-remote+host', fsPath: '/remote' } },
+  ];
+  assert.equal(resolveLastSessionKey([], 0), 'dsh.lastSessionId:');
+  assert.equal(resolveLastSessionKey(folders, 0), 'dsh.lastSessionId:/local');
+  assert.equal(resolveLastSessionKey(folders, 9), 'dsh.lastSessionId:/local');
+  assert.equal(resolveLastSessionKey(folders, 1), undefined);
+  assert.equal(resolveLastSessionKey(folders, 2), undefined);
+  assert.equal(resolveLastSessionKey(folders, 3, 'wsl'), undefined);
+  assert.equal(resolveLastSessionKey(folders, 3, 'ssh-remote'), 'dsh.lastSessionId:/remote');
 });

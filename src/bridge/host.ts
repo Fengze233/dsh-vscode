@@ -333,8 +333,9 @@ async function openLocalFile(msg: OpenMessage, deps: BridgeMessageDeps): Promise
     file = await checkedFile(r.path, deps);
   } catch (err) {
     // 仅 checkedFile 完成根授权和真实路径校验后才会返回目录目标。
-    if (err instanceof DirectoryTarget && deps.openDirectory) {
-      return deps.openDirectory(err.path);
+    if (err instanceof DirectoryTarget) {
+      if (msg.version === 2 && msg.line !== undefined) throw new Error('目录不支持行列定位');
+      if (deps.openDirectory) return deps.openDirectory(err.path);
     }
     if (!absolute && msg.version === undefined && deps.findFilesByName && err instanceof MissingTarget) {
       return openByFileName(msg.path, r.path, deps);

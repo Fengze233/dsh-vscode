@@ -19,7 +19,7 @@ import { openBridgeImage } from './panel/open-bridge-image';
 import { ChangesSummaryCache } from './bridge/changes-cache';
 import { snapshotStoreFor } from './bridge/changes-snapshots';
 import { StatusBarController } from './statusbar';
-import { resolveWorkspaceRoot } from './workspaceRoot';
+import { resolveLastSessionKey, resolveWorkspaceRoot } from './workspaceRoot';
 import { formatMentions, formatSelectionReference, type MentionTarget } from './chatMentions';
 import { createUrlResolver, handshakeTimeoutMs, bridgeEvalDelayMs, classifyRemote, toLocalhostUrl } from './remote';
 import { createDshProxy, type DshProxy } from './service/proxy';
@@ -794,8 +794,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ...(restoreSessionOnLoad ? { lastSessionId: () => readLastSession() } : {}),
     // 桥接上报当前显示的会话变化 → 按工作区根持久化，供下次 Reload 恢复
     onActiveSession: (sessionId) => {
-      if (typeof sessionId !== 'string' || sessionId === '' || readLastSession() === sessionId) return;
-      void context.globalState.update(lastSessionKey(), sessionId);
+      if (typeof sessionId !== 'string' || sessionId === '') return;
+      const key = lastSessionKey();
+      if (key === undefined || readLastSession(key) === sessionId) return;
+      void context.globalState.update(key, sessionId);
     },
     // 「本轮改动」清单缓存（重启 DSH 后回放，卡片历史保留）
     changesSummaryCache: {
@@ -892,9 +894,11 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   // 「Reload Window 后恢复上次对话」：按当前工作区根记住桥接上报的最近活跃会话 id。
   // globalState 跨重载保留；按根区分避免在不同项目之间串会话。
-  const lastSessionKey = (): string => `dsh.lastSessionId:${workspaceRootGetter() ?? ''}`;
-  const readLastSession = (): string | undefined => {
-    const id = context.globalState.get<string>(lastSessionKey());
+  const lastSessionKey = (): string | undefined =>
+    resolveLastSessionKey(vscode.workspace.workspaceFolders ?? [], readConfig().config.workspaceRootIndex, vscode.env.remoteName);
+  const readLastSession = (key = lastSessionKey()): string | undefined => {
+    if (key === undefined) return undefined;
+    const id = context.globalState.get<string>(key);
     return typeof id === 'string' && id !== '' ? id : undefined;
   };
 

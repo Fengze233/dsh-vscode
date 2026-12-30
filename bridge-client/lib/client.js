@@ -67,9 +67,10 @@ window.__ModuleLoader__.load({
           let cwd = input.cwd;
           if (cwd === undefined && !/^(?:\/|[a-z]:[\\/])/i.test(path)) {
             try {
-              cwd = resolveSessionCwd(ctx, sessionId ?? resolveCurrentSessionId(ctx, lastSeenSessionId));
+              const targetSession = sessionId ?? resolveCurrentSessionId(ctx, lastSeenSessionId);
+              cwd = resolveSessionCwd(ctx, targetSession);
+              if (targetSession && !cwd) return false;
             } catch { return false; }
-            if (sessionId && !cwd) return false;
           }
           const request = { path, kind, sessionId, cwd, line, endLine, column };
           if (!validLocalRequest(request)) return false;
@@ -820,9 +821,10 @@ window.__ModuleLoader__.load({
         bridgeToken = d.token;
         imageFallbackEnabled = d.imageFallback === true; // v0.3.0：非视觉模型图片降级开关（随 hello 下发）
         // v0.5.1：新开编辑区标签页时绑定 VS Code 工作区（恢复的标签页不会带 bootstrapWorkspace=true）。
-        // hello 每 250ms 重发一次，noteWorkspaceBootstrap 内部只认第一次。
+        // hello 每 250ms 重发一次，同 token 和根复用在途操作。
         // Reload Window 恢复：hello 带 restoreSessionId 时优先恢复该会话，不再请求工作区空白会话。
         if (typeof d.restoreSessionId === "string" && d.restoreSessionId !== "") {
+          workspaceBootstrap = null;
           noteRestoreSession(d);
         } else {
           noteWorkspaceBootstrap(d);
@@ -1516,6 +1518,7 @@ window.__ModuleLoader__.load({
       listen(window, "pagehide", () => {
         flushAllBatches("页面卸载");
         resetOpener();
+        workspaceBootstrap = null;
         bridgeToken = "";
       });
     }
@@ -1531,29 +1534,30 @@ window.__ModuleLoader__.load({
     // （复用）空白会话；重载恢复的标签页由扩展侧下发 bootstrapWorkspace=false，不触发。
     // 依赖 DSH 客户端服务 workspaces（注册/查询）与 uiWorkspace（切换并打开空白会话）；
     // 老版本 DSH 没有这两个服务时静默降级，不影响文件/剪贴板等既有桥接能力。
-    let pendingWorkspaceBootstrapRoot = null; // 待执行的工作区根（一次性）
-    const startedWorkspaceBindings = new Set(); // 同页面卸载再挂载也不重放已发起的绑定
+    let workspaceBootstrap = null; // 当前握手的请求，卸载或切换目标后旧请求失效
+    const workspaceBindings = new Map(); // 跨挂载复用注册和打开的 Promise，成功后仅保留完成标记
     // 每次挂载都重新封装服务。即使重用同一个 ctx，旧任务也能按对象身份识别卸载。
     let workspaceServices = null;
     const WORKSPACE_BOOTSTRAP_TIMEOUT_MS = 4000; // 等 DSH 列表就绪的上限
 
     /** 仅保留最近一次握手的绑定请求，服务尚未就绪时仍可稍后执行。 */
     function noteWorkspaceBootstrap(data) {
-      pendingWorkspaceBootstrapRoot = workspaceBootstrapRoot(data);
+      const root = workspaceBootstrapRoot(data);
+      const key = JSON.stringify([bridgeToken, root]);
+      if (workspaceBootstrap?.key !== key) {
+        workspaceBootstrap = root === null ? null : { key, root };
+      }
       maybeBootstrapWorkspace();
     }
 
     /** 服务与请求都就绪时执行一次绑定 */
     function maybeBootstrapWorkspace() {
-      if (pendingWorkspaceBootstrapRoot === null) return;
+      const request = workspaceBootstrap;
+      if (!request || request.started || workspaceBindings.get(request.key) === null) return;
       const services = resolveWorkspaceServices();
       if (services === null) return; // 服务未就绪：等 ctx.inject 回调再次调用
-      const root = pendingWorkspaceBootstrapRoot;
-      pendingWorkspaceBootstrapRoot = null;
-      const key = JSON.stringify([bridgeToken, root]);
-      if (startedWorkspaceBindings.has(key)) return;
-      startedWorkspaceBindings.add(key);
-      void bindWorkspace(root, services, key);
+      request.started = true;
+      void bindWorkspace(request, services);
     }
 
     /** 取工作区相关服务；缺失（老版本 DSH）时返回 null → 自动降级为无操作 */
@@ -1608,37 +1612,54 @@ window.__ModuleLoader__.load({
     }
 
     /** 注册（幂等）VS Code 工作区并打开它的空白会话；失败只记日志，绝不打扰用户 */
-    async function bindWorkspace(root, services, key) {
+    async function bindWorkspace(request, services) {
+      const { key, root } = request;
+      const binding = workspaceBindings.get(key) ?? {};
+      let registered = !!binding.opening;
       let ok = false;
       let reason = "";
       try {
         const { workspaces, uiWorkspace } = services;
-        if (workspaces && typeof workspaces.create === "function"
-          && uiWorkspace && typeof uiWorkspace.openWorkspace === "function") {
-          // 等待列表时若卸载，尚未发起注册，允许新挂载重新处理同一请求。
-          const release = () => startedWorkspaceBindings.delete(key);
-          cleanups.add(release);
-          await waitForWorkspaceLists(services);
-          cleanups.delete(release);
-          if (services !== workspaceServices) return;
-          const view = await workspaces.create({ path: root });
-          if (services !== workspaceServices) return;
-          const workspaceId = view && view.workspaceId;
-          if (typeof workspaceId === "string" && workspaceId !== "") {
-            await uiWorkspace.openWorkspace(workspaceId);
-            ok = true;
-            console.log("[dsh-vscode-bridge] bound workspace:", root);
-          } else {
-            reason = "workspace id empty";
+        if (!binding.registration) {
+          if (typeof workspaces.create !== "function" || typeof uiWorkspace.openWorkspace !== "function") {
+            reason = "workspace services unavailable";
+            return;
           }
-        } else {
-          reason = "workspace services unavailable";
+          await waitForWorkspaceLists(services);
+          if (request !== workspaceBootstrap) return;
+          binding.registration = Promise.resolve(workspaces.create({ path: root }));
+          workspaceBindings.set(key, binding);
         }
+        if (!binding.opening) {
+          const view = await binding.registration;
+          if (typeof view?.workspaceId !== "string" || !view.workspaceId) {
+            if (workspaceBindings.get(key) === binding) workspaceBindings.delete(key);
+            reason = "workspace id empty";
+            return;
+          }
+          if (request !== workspaceBootstrap) return;
+          registered = true;
+          binding.opening = Promise.resolve(uiWorkspace.openWorkspace(view.workspaceId));
+        }
+        await binding.opening;
+        ok = true;
       } catch (err) {
+        if (registered) delete binding.opening;
+        else if (workspaceBindings.get(key) === binding) workspaceBindings.delete(key);
         reason = String(err);
-        console.warn("[dsh-vscode-bridge] bind workspace failed", err);
+      } finally {
+        if (request === workspaceBootstrap) finishWorkspaceBootstrap(request, ok, reason);
       }
-      if (services !== workspaceServices) return;
+    }
+
+    function finishWorkspaceBootstrap(request, ok, reason) {
+      if (ok) {
+        workspaceBindings.set(request.key, null);
+        console.log("[dsh-vscode-bridge] bound workspace:", request.root);
+      } else {
+        request.started = false;
+        console.warn("[dsh-vscode-bridge] bind workspace failed", reason);
+      }
       // 无论成败都回执（带失败原因）：扩展据此停止重渲染时重发请求，并把原因写进 DSH 日志
       try {
         parent.postMessage(buildWorkspaceBootstrapAck(ok, reason), "*");
@@ -1814,7 +1835,7 @@ window.__ModuleLoader__.load({
       resetOpener();
       bridgeToken = generation = "";
       imageFallbackEnabled = false;
-      dshCtx = workspaceServices = pendingWorkspaceBootstrapRoot = null;
+      dshCtx = workspaceServices = workspaceBootstrap = null;
       if (pendingRestoreSessionId !== null || restoreInFlight) {
         pendingRestoreSessionId = null;
         restoreInFlight = restoreSessionRequested = false;
@@ -1837,11 +1858,18 @@ window.__ModuleLoader__.load({
       if (!cleanups.size) bindBridge();
       dshCtx = ctx ?? null;
       if (typeof ctx?.effect === "function") {
-        const dispose = typeof ctx.reflect?.provide === "function" ? provideOpener(ctx) : undefined;
-        ctx.effect(() => () => {
+        try {
+          ctx.effect(() => {
+            const dispose = typeof ctx.reflect?.provide === "function" ? provideOpener(ctx) : undefined;
+            return () => {
+              unbindBridge();
+              return dispose?.();
+            };
+          });
+        } catch (err) {
           unbindBridge();
-          return dispose?.();
-        });
+          throw err;
+        }
         if (!bridgeToken && parent !== window) parent.postMessage({ kind: "bridgeReady" }, "*");
       }
       if (dshCtx && typeof dshCtx.inject === "function") {

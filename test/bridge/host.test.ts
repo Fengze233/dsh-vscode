@@ -78,6 +78,7 @@ test('仅允许 VS Code 与 DSH 已登记根内的普通文件，拒绝伪造 cw
   }
   await symlink(outside, join(agents, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
   const opened: unknown[] = [];
+  const directories: string[] = [];
   const replies: any[] = [];
   const deps: BridgeMessageDeps = {
     workspaceRoot: work,
@@ -85,6 +86,7 @@ test('仅允许 VS Code 与 DSH 已登记根内的普通文件，拒绝伪造 cw
     registeredRoots: async () => [agents],
     openExternal: async () => false,
     openTextDocument: async (p, req) => { opened.push([p, req?.line]); },
+    openDirectory: async p => { directories.push(p); },
     showWarning: () => {},
     reply: async m => { replies.push(m); },
   };
@@ -109,8 +111,15 @@ test('仅允许 VS Code 与 DSH 已登记根内的普通文件，拒绝伪造 cw
   }
   assert.equal(opened.length, 3);
 
-  const directories: string[] = [];
-  deps.openDirectory = async p => { directories.push(p); };
+  for (const position of [{ line: 1 }, { line: 2, column: 3 }, { line: 2, endLine: 4 }]) {
+    const count = replies.length;
+    await handleBridgeMessage({ ...request, path: work, ...position }, deps);
+    assert.equal(replies.length, count + 1);
+    assert.equal(replies[count].ok, false);
+    assert.match(replies[count].error, /目录不支持行列定位/);
+  }
+  assert.deepEqual(directories, []);
+  assert.equal(opened.length, 3);
   deps.findFilesByName = async () => { assert.fail('精确目录不得按名查找'); };
   for (const path of [work, agents, outside, join(agents, 'escape'), 'missing']) {
     await handleBridgeMessage({ ...request, line: undefined, path }, deps);

@@ -23,7 +23,10 @@ function fakeManager() {
 function fakeView() {
   const received: Array<{ (msg: unknown): void }> = [];
   const posted: unknown[] = [];
+  let onDispose: (() => void) | undefined;
   return {
+    onDidDispose: (cb: () => void) => { onDispose = cb; },
+    dispose: () => onDispose?.(),
     webview: {
       options: {} as Record<string, unknown>,
       cspSource: 'vscode-webview:',
@@ -216,6 +219,66 @@ test('宿主在重载和解绑时撤销握手，过期 ACK 不能重新授权', 
   assert.equal(view.received.length, 0);
   view.fire({ ...ack, generation: token + ':1' });
   assert.equal(Reflect.get(provider, 'openGeneration'), undefined);
+});
+
+test('侧栏销毁撤销握手，等待读取文档或显示编辑器的请求不得继续定位', async t => {
+  useWorkspace(t);
+  const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined,
+    () => '/proj', undefined, undefined, undefined, undefined, { bootstrapWorkspace: () => true });
+  const editor = { selection: null, revealRange: () => assert.fail('销毁后不应滚动') };
+  let view: ReturnType<typeof fakeView>;
+  let shown = 0;
+  const read = t.mock.method(vscodeStub.workspace, 'openTextDocument', async () => ({
+    lineCount: 1, lineAt: () => ({ text: 'x' }),
+  }));
+  t.mock.method(vscodeStub.window, 'showTextDocument', async () => {
+    shown++;
+    view.dispose();
+    return editor;
+  });
+  for (const stage of ['read', 'show']) {
+    view = fakeView();
+    provider.resolveWebviewView(view as never);
+    assert.ok(view.webview.html.includes('const BOOTSTRAP_WORKSPACE = true;'));
+    view.fire({ type: 'bridgeWorkspaceBootstrapAck', ok: true });
+    const generation = Reflect.get(provider, 'bridgeToken') + ':0';
+    view.fire({ type: 'bridgeAck', generation, ok: true });
+    assert.equal(Reflect.get(provider, 'openGeneration'), generation);
+    const deps = Reflect.get(provider, 'bridgeDeps').call(provider);
+    const pending = deps.openTextDocument('x.ts', { line: 1, kind: 'file' });
+    if (stage === 'read') view.dispose();
+    await assert.rejects(pending, /重载/);
+    assert.equal(read.mock.callCount(), stage === 'read' ? 1 : 2);
+    assert.equal(shown, stage === 'read' ? 0 : 1);
+    assert.equal(editor.selection, null);
+    assert.equal(view.received.length, 0);
+    assert.equal(provider.isSurfaceVisible(), false);
+    assert.equal(Reflect.get(provider, 'openGeneration'), undefined);
+    assert.equal(Reflect.get(provider, 'webview'), null);
+  }
+});
+
+test('旧侧栏延迟销毁和回执不影响已绑定的新侧栏或编辑区面板', async () => {
+  for (const sidebar of [true, false]) {
+    const provider = new DshPanelProvider(fakeManager() as never);
+    const old = fakeView();
+    const current = fakeView();
+    provider.resolveWebviewView(old as never);
+    const previous = Reflect.get(provider, 'bridgeToken') + ':0';
+    old.fire({ type: 'bridgeAck', generation: previous, ok: true });
+    const deps = Reflect.get(provider, 'bridgeDeps').call(provider);
+    if (sidebar) provider.resolveWebviewView(current as never);
+    else provider.resolveWebview(current.webview as never);
+    const generation = Reflect.get(provider, 'bridgeToken') + ':0';
+    current.fire({ type: 'bridgeAck', generation, ok: true });
+    old.dispose();
+    await deps.reply({ type: 'bridgeOpenFileAck', generation: previous, requestId: 'old', ok: false });
+    assert.deepEqual(current.posted, []);
+    assert.equal(provider.isSurfaceVisible(), true);
+    assert.equal(current.received.length, 1);
+    assert.equal(Reflect.get(provider, 'openGeneration'), generation);
+    assert.equal(Reflect.get(provider, 'webview'), current.webview);
+  }
 });
 
 test('跨根仅向本机认证代理查询登记目录且禁止重定向', async t => {

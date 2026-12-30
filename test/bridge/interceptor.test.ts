@@ -208,6 +208,7 @@ function loadBridge(opts: {
     outDir,
     window: fakeWindow,
     document: fakeDocument,
+    clipboard: sandbox.navigator.clipboard,
     windowListeners,
     docListeners,
     docElements,
@@ -275,6 +276,180 @@ test('同 token 和根的重复 hello、重握手和插件重挂只注册并打�
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }
+});
+
+test('注册和打开工作区期间分别重挂，只由当前挂载接续操作和回执', async (t) => {
+  let register!: (view: { workspaceId: string }) => void;
+  const registration = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+  let finish!: () => void;
+  const opening = new Promise<void>(resolve => { finish = resolve; });
+  const calls: string[] = [];
+  let dispose!: () => void;
+  const services = new Map<string, unknown>([
+    ['workspaces', { create() { calls.push('create'); return registration; } }],
+    ['uiWorkspace', { openWorkspace() { calls.push('旧挂载打开'); } }],
+  ]);
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    ctx: {
+      get: (name: string) => services.get(name),
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+  const mod = b.apply();
+  const hello = () => b.emitWin('message', {
+    kind: 'bridgeHello', token: 't', workspaceRoot: '/proj', bootstrapWorkspace: true,
+  });
+  const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+  hello();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['create']);
+  dispose();
+  services.set('uiWorkspace', { openWorkspace(id: string) { calls.push('open ' + id); return opening; } });
+  b.reapply(mod);
+  hello();
+  hello();
+  register({ workspaceId: 'one' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['create', 'open one']);
+  assert.equal(acks().length, 0);
+  dispose();
+  b.reapply(mod);
+  hello();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(acks().length, 0);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: true }]);
+  hello();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['create', 'open one']);
+  assert.equal(acks().length, 1);
+});
+
+test('工作区注册或打开失败后仅重试失败步骤，过期请求不得打开或回执', async (t) => {
+  let register!: (view: { workspaceId: string }) => void;
+  const pending = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+  let creates = 0;
+  const opened: string[] = [];
+  const services = new Map<string, unknown>([
+    ['workspaces', { async create() {
+      if (++creates === 1) return pending;
+      if (creates === 2) throw new Error('registration failed');
+      return { workspaceId: 'new' };
+    } }],
+    ['uiWorkspace', { async openWorkspace(id: string) {
+      opened.push(id);
+      if (opened.length === 1) throw new Error('open failed');
+    } }],
+  ]);
+  let dispose!: () => void;
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    ctx: {
+      get: (name: string) => services.get(name),
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+  b.apply();
+  const hello = (token: string) => b.emitWin('message', {
+    kind: 'bridgeHello', token, workspaceRoot: '/proj', bootstrapWorkspace: true,
+  });
+  const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+  hello('old');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 1);
+  hello('new');
+  register({ workspaceId: 'old' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, []);
+  assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: registration failed' }]);
+  hello('new');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new']);
+  assert.deepEqual(plain(acks()[1]), { kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: open failed' });
+  hello('new');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new', 'new']);
+  assert.deepEqual(acks().map(m => m.ok), [false, false, true]);
+});
+
+test('精确打开相对路径时，已选会话缺少 cwd 不得回落到工作区根', (t) => {
+  let selected = 'B';
+  const byId: Record<string, { cwd: string }> = { A: { cwd: '/A' } };
+  let service: any;
+  let dispose!: () => void;
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    openTimeout: () => {},
+    ctx: {
+      uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: selected }) } },
+      sessions: { list: { getSnapshot: () => ({ byId }) } },
+      reflect: { provide(_name: string, value: unknown) { service = value; return () => {}; } },
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+  b.apply();
+  b.emitWin('message', { kind: 'bridgeHello', token: 't', generation: 't:1', exactOpenFile: 1, workspaceRoot: '/A' });
+  const relative = { kind: 'file', path: 'same.ts' };
+  const opens = () => b.parentMessages.filter(m => m.kind === 'openFile');
+  const event = activation('keydown', { key: 'Enter' });
+  assert.equal(service.tryOpen(relative, event), false);
+  assert.equal(event.defaultPrevented, false);
+  assert.equal(service.tryOpen({ ...relative, sessionId: 'B' }, activation()), false);
+  assert.equal(opens().length, 0);
+  assert.equal(service.tryOpen({ ...relative, cwd: '/explicit' }, activation()), true);
+  assert.equal(service.tryOpen({ ...relative, path: '/abs/same.ts' }, activation()), true);
+  byId.B = { cwd: '/B' };
+  assert.equal(service.tryOpen(relative, event), true);
+  selected = '';
+  assert.equal(service.tryOpen(relative, activation()), true);
+  assert.deepEqual(opens().map(m => m.request.cwd), ['/explicit', undefined, '/B', undefined]);
+  for (const { requestId } of opens()) b.emitWin('message', { kind: 'openFileAck', generation: 't:1', requestId, ok: true });
+});
+
+test('Cordis 注册抛错时恢复工厂绑定，同一模块可重新挂载和卸载', (t) => {
+  const fetch = async () => jsonResponse({});
+  const b = loadBridge({ fetch });
+  t.after(() => rmSync(b.outDir, { recursive: true, force: true }));
+  const writeText = b.clipboard.writeText = async () => {};
+  const mod = b.apply();
+  const conflict = new Error('service already registered');
+  let fail = true;
+  let dispose!: () => void;
+  let service: any;
+  const ctx = {
+    reflect: { provide(_name: string, value: unknown) {
+      if (fail) throw conflict;
+      service = value;
+      return () => { service = undefined; };
+    } },
+    effect(register: () => () => void) { dispose = register(); },
+  };
+  const assertRestored = () => {
+    assert.equal(b.window.fetch, fetch);
+    assert.equal(b.clipboard.writeText, writeText);
+    for (const listeners of [...b.windowListeners.values(), ...b.docListeners.values()]) assert.equal(listeners.size, 0);
+  };
+  assert.notEqual(b.window.fetch, fetch);
+  assert.notEqual(b.clipboard.writeText, writeText);
+  assert.throws(() => mod.apply(ctx), (err: unknown) => err === conflict);
+  assertRestored();
+  fail = false;
+  mod.apply(ctx);
+  assert.equal(service.version, 1);
+  assert.notEqual(b.window.fetch, fetch);
+  assert.notEqual(b.clipboard.writeText, writeText);
+  assert.equal(b.windowListeners.get('message')?.size, 1);
+  assert.equal(b.docListeners.get('click')?.size, 1);
+  dispose();
+  assert.equal(service, undefined);
+  assertRestored();
 });
 
 test('Cordis 跨插件可选服务：握手、可信激活、ACK/超时单次结算、卸载', () => {

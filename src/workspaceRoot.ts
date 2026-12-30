@@ -18,3 +18,14 @@ export function resolveWorkspaceRoot(
   const folder = folders[index] ?? folders[0];
   return folder && isSupportedWorkspaceUri(folder.uri, remoteName) ? folder.uri.fsPath : undefined;
 }
+
+/** 仅空窗口使用空后缀。不支持的根不参与会话恢复和保存。 */
+export function resolveLastSessionKey(
+  folders: readonly { uri: WorkspaceUri }[],
+  index: number,
+  remoteName?: string,
+): string | undefined {
+  const root = resolveWorkspaceRoot(folders, index, remoteName);
+  if (folders.length > 0 && !root) return undefined;
+  return `dsh.lastSessionId:${root ?? ''}`;
+}
