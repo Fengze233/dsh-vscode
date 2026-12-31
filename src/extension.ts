@@ -19,7 +19,7 @@ import { openBridgeImage } from './panel/open-bridge-image';
 import { ChangesSummaryCache } from './bridge/changes-cache';
 import { snapshotStoreFor } from './bridge/changes-snapshots';
 import { StatusBarController } from './statusbar';
-import { resolveWorkspaceRoot } from './workspaceRoot';
+import { resolveLastSessionKey, resolveWorkspaceRoot } from './workspaceRoot';
 import { formatMentions, formatSelectionReference, type MentionTarget } from './chatMentions';
 import { createUrlResolver, handshakeTimeoutMs, bridgeEvalDelayMs, classifyRemote, toLocalhostUrl } from './remote';
 import { createDshProxy, type DshProxy } from './service/proxy';
@@ -96,7 +96,7 @@ function toManagerOptions(config: DshConfig): ManagerOptions {
     extraArgs: config.extraArgs,
     autoStart: config.autoStart,
     // 子进程工作目录兜底：按 dsh.workspaceRootIndex 解析工作区根目录，让 dsh web 以工作区为 cwd
-    cwd: resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], config.workspaceRootIndex),
+    cwd: resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], config.workspaceRootIndex, vscode.env.remoteName),
     executablePath: config.executablePath,
     openInBrowser: config.openInBrowser,
     timeoutMs: 3000,
@@ -777,6 +777,8 @@ export function activate(context: vscode.ExtensionContext): void {
   /** 面板 UI 接线（会话三态 + 代理地址覆盖 + 登录提交回调） */
   const panelUi = (bootstrapWorkspace?: () => boolean, restoreSessionOnLoad = true): PanelProviderUiOpts => ({
     authState: () => authSessionState,
+    hasAuthenticatedSession: () => manager?.getSnapshot().state === 'ready'
+      && !!getValidSession(serviceAuthority(), { fetchImpl: fetch, store: sessionStore })?.cookie,
     // 自动启动关闭时，失败/空闲页面提供「连接外部实例」入口（issue #61）
     autoStart: () => readConfig().config.autoStart,
     // 会话「本轮改动」卡片：用 VS Code 原生 diff 打开（基线 git HEAD；非 git 工作区回退打开文件）
@@ -792,8 +794,10 @@ export function activate(context: vscode.ExtensionContext): void {
     ...(restoreSessionOnLoad ? { lastSessionId: () => readLastSession() } : {}),
     // 桥接上报当前显示的会话变化 → 按工作区根持久化，供下次 Reload 恢复
     onActiveSession: (sessionId) => {
-      if (typeof sessionId !== 'string' || sessionId === '' || readLastSession() === sessionId) return;
-      void context.globalState.update(lastSessionKey(), sessionId);
+      if (typeof sessionId !== 'string' || sessionId === '') return;
+      const key = lastSessionKey();
+      if (key === undefined || readLastSession(key) === sessionId) return;
+      void context.globalState.update(key, sessionId);
     },
     // 「本轮改动」清单缓存（重启 DSH 后回放，卡片历史保留）
     changesSummaryCache: {
@@ -873,9 +877,9 @@ export function activate(context: vscode.ExtensionContext): void {
   manager.setExitBehavior(!config.stopOnExit);
 
   // 工作区根目录解析：多根工作区按 dsh.workspaceRootIndex 取根（越界回退第一个）。
-  // 该 getter 仅用于 provider 的文件相对路径解析（openFile 的 workspaceRoot 兜底基准）。
+  // 同时供相对路径解析和工作区自动绑定使用，不传递虚拟文件系统路径。
   const workspaceRootGetter = (): string | undefined =>
-    resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], readConfig().config.workspaceRootIndex);
+    resolveWorkspaceRoot(vscode.workspace.workspaceFolders ?? [], readConfig().config.workspaceRootIndex, vscode.env.remoteName);
   /**
    * 工作区绑定 getter 工厂（v0.5.1）：带日志，便于排查「请求到底发没发」。
    *
@@ -890,9 +894,11 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   // 「Reload Window 后恢复上次对话」：按当前工作区根记住桥接上报的最近活跃会话 id。
   // globalState 跨重载保留；按根区分避免在不同项目之间串会话。
-  const lastSessionKey = (): string => `dsh.lastSessionId:${workspaceRootGetter() ?? ''}`;
-  const readLastSession = (): string | undefined => {
-    const id = context.globalState.get<string>(lastSessionKey());
+  const lastSessionKey = (): string | undefined =>
+    resolveLastSessionKey(vscode.workspace.workspaceFolders ?? [], readConfig().config.workspaceRootIndex, vscode.env.remoteName);
+  const readLastSession = (key = lastSessionKey()): string | undefined => {
+    if (key === undefined) return undefined;
+    const id = context.globalState.get<string>(key);
     return typeof id === 'string' && id !== '' ? id : undefined;
   };
 

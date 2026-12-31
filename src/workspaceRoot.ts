@@ -1,25 +1,31 @@
-// src/workspaceRoot.ts — 工作区根目录解析（纯函数，可单测）
-// 职责：从 VS Code 的工作区文件夹列表中按索引取出目标根目录的绝对路径。
-// 该函数与 vscode 模块解耦，仅依赖结构化的只读视图（只读取 uri.fsPath），
-// 既便于 node:test 单测，也便于被多个装配点复用。
-//
-// 当前唯一消费方：extension.ts 的 toManagerOptions —— 用它解析出 dsh web 子进程的
-// 工作目录（cwd 兜底），让 `dsh web` 以 VS Code 工作区根目录作为进程工作目录启动。
-// 注意：本函数只负责"选哪一个根目录"，不负责任何工作区同步/实体创建等副作用；
-// 工作区自动同步功能已按用户决定移除，本函数作为 spawn cwd 兜底的基础能力保留。
+// 启动目录、面板自动绑定和文件授权必须使用同一套 URI 规则。
+type WorkspaceUri = { scheme: string; authority?: string; fsPath: string };
 
-/**
- * 多根工作区按索引取根目录。
- * 规则：空工作区返回 undefined；索引越界（含负索引）回退第一个根目录。
- * @param folders VS Code 工作区文件夹列表（只读视图，仅需 uri.fsPath）
- * @param index 目标根目录索引（多根工作区时由 dsh.workspaceRootIndex 决定）
- * @returns 选中根目录的绝对路径；空工作区返回 undefined
- */
+export function isSupportedWorkspaceUri(uri: WorkspaceUri, remoteName?: string): boolean {
+  if (uri.scheme === 'file') return !uri.authority;
+  if (uri.scheme !== 'vscode-remote' || !remoteName || !uri.authority) return false;
+  const separator = uri.authority.indexOf('+');
+  return separator > 0 && separator < uri.authority.length - 1
+    && uri.authority.slice(0, separator) === remoteName;
+}
+
+/** 先按原始索引选目录。仅索引越界时回退第一个，不把虚拟根替换为另一个工作区。 */
 export function resolveWorkspaceRoot(
-  folders: readonly { uri: { fsPath: string } }[],
+  folders: readonly { uri: WorkspaceUri }[],
   index: number,
+  remoteName?: string,
 ): string | undefined {
-  if (folders.length === 0) return undefined;
-  const f = folders[index] ?? folders[0];
-  return f.uri.fsPath;
+  const folder = folders[index] ?? folders[0];
+  return folder && isSupportedWorkspaceUri(folder.uri, remoteName) ? folder.uri.fsPath : undefined;
+}
+
+/** 仅空窗口使用空后缀。不支持的根不参与会话恢复和保存。 */
+export function resolveLastSessionKey(
+  folders: readonly { uri: WorkspaceUri }[],
+  index: number,
+  remoteName?: string,
+): string | undefined {
+  const root = resolveWorkspaceRoot(folders, index, remoteName);
+  if (folders.length > 0 && !root) return undefined;
+  return `dsh.lastSessionId:${root ?? ''}`;
 }

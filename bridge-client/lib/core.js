@@ -49,6 +49,25 @@ export function buildOpenExternalMessage(url) {
   return { kind: 'openExternal', url };
 }
 
+// 两端均在 path.resolve 消去穿越路径前校验原始输入。
+export function validLocalPath(path) {
+  if (typeof path !== 'string' || !path.trim() || /[\x00-\x1f\x7f-\x9f]/.test(path)) return false;
+  if (/^(?:[A-Za-z]:)?[\\/]{2}|^\\/.test(path) || path.replace(/^[A-Za-z]:(?=[\\/])/, '').includes(':')) return false;
+  return !path.split(/[\\/]/).some(part => /^\.\. *$/.test(part)
+    || /^(con|prn|aux|nul|com[1-9]|lpt[1-9]) *(?:\.|$)/i.test(part));
+}
+
+export function validLocalRequest(request) {
+  if (!request || typeof request !== 'object') return false;
+  const { path, kind, cwd, sessionId, line, endLine, column } = request;
+  if (!validLocalPath(path) || (kind !== 'file' && kind !== 'image')) return false;
+  if (cwd !== undefined && (!validLocalPath(cwd) || !/^(?:\/|[A-Za-z]:[\\/])/.test(cwd))) return false;
+  if (sessionId !== undefined && (typeof sessionId !== 'string' || !sessionId.trim() || /[\x00-\x1f\x7f]/.test(sessionId))) return false;
+  if (line === undefined) return column === undefined && endLine === undefined;
+  if (![line, endLine, column].every(n => n === undefined || (Number.isSafeInteger(n) && n > 0))) return false;
+  return endLine === undefined || (column === undefined && endLine >= line);
+}
+
 // 构造"打开文件"消息（cwd 为会话工作目录，可选；无 cwd 时改为携带诊断字段）
 export function buildOpenFileMessage(path, cwd, missReason) {
   if (cwd !== undefined) return { kind: 'openFile', path, cwd };
@@ -800,4 +819,3 @@ export async function rewriteRpcId(response, rpcId) {
     headers: { 'content-type': response.headers.get('content-type') ?? 'application/json' },
   });
 }
-

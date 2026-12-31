@@ -41,6 +41,13 @@ const ACCEPT_BODY = { rpcId: 'orig-1', result: { ok: true, value: { accepted: tr
 /** 构造并加载桥接工厂，返回可调用的沙箱句柄 */
 function loadBridge(opts: {
   fetch: (input: unknown, init: any) => Promise<Response>
+  openTimeout?: (expire: () => void) => void
+  intervals?: {
+    now?: () => number
+    setInterval: (cb: () => void, ms: number) => number
+    clearInterval: (id: number) => void
+  }
+  warn?: (...args: unknown[]) => void
   /** 「本轮改动」清单缓存桩：扩展宿主按 key 返回缓存 payload（undefined = 无缓存） */
   summaryCache?: (key: string) => unknown
   /** 模拟扩展对 snapshotTurn 的保存回执（indices = 实际保存的文件下标） */
@@ -75,8 +82,8 @@ function loadBridge(opts: {
   const docElements = new Map<string, any>();
   let loadedPlugin: any = null;
 
-  const emitWin = (type: string, data: unknown, source: unknown = parent) => {
-    for (const fn of windowListeners.get(type) ?? []) fn({ data, source });
+  const emitWin = (type: string, data: unknown, source: unknown = parent, origin = 'vscode-webview://current') => {
+    for (const fn of windowListeners.get(type) ?? []) fn({ data, source, origin });
   };
   const emitDoc = (type: string, ev: unknown) => {
     for (const fn of docListeners.get(type) ?? []) fn(ev);
@@ -126,13 +133,16 @@ function loadBridge(opts: {
     innerWidth: 1280,
     innerHeight: 800,
     // 「本轮改动」清单缓存按 location 解析相对 URL（DSH 客户端用 document 相对地址 fetch）
-    location: { href: 'http://127.0.0.1:3080/?token=test' },
+    location: { href: 'http://127.0.0.1:3080/?token=test', ancestorOrigins: ['vscode-webview://current'] },
     // 测试默认把「模型看完即删」的 TTL 设为 30ms：批次自动快速删除，避免测试结束时残留定时器
     __dshBridgeImageTtlMs: 30,
   };
   const fakeDocument: Record<string, any> = {
     addEventListener(type: string, fn: (...a: any[]) => void) {
       (docListeners.get(type) ?? (docListeners.set(type, new Set()).get(type)!)).add(fn);
+    },
+    removeEventListener(type: string, fn: (...a: any[]) => void) {
+      docListeners.get(type)?.delete(fn);
     },
     activeElement: null,
     // ChangedFiles 卡片点击：文件绝对路径在 aria-describedby 指向的隐藏 span 里，
@@ -159,10 +169,14 @@ function loadBridge(opts: {
     URL: globalThis.URL,
     // turn 快照 diff 的查询串用 URLSearchParams 构造，vm 沙箱同样不是内建全局
     URLSearchParams: globalThis.URLSearchParams,
-    setTimeout,
+    setTimeout: (cb: () => void, ms: number) =>
+      ms === 10000 && opts.openTimeout ? opts.openTimeout(cb) : setTimeout(cb, ms),
     clearTimeout,
+    setInterval: opts.intervals?.setInterval ?? setInterval,
+    clearInterval: opts.intervals?.clearInterval ?? clearInterval,
+    ...(opts.intervals?.now ? { Date: { now: opts.intervals.now } } : {}),
     // —— 撤销/重做测试用 DOM 桩 ——
-    Event: class { type: string; bubbles: boolean; constructor(type: string, opts?: { bubbles?: boolean }) { this.type = type; this.bubbles = !!(opts && opts.bubbles); } },
+    Event,
     HTMLTextAreaElement: {
       prototype: (() => {
         const proto: any = {};
@@ -181,7 +195,7 @@ function loadBridge(opts: {
     // 用简单对象包裹，避免跨 realm console 对象参与 runner 的结果序列化
     console: {
       log: (...a: unknown[]) => console.log(...a),
-      warn: (...a: unknown[]) => console.warn(...a),
+      warn: opts.warn ?? ((...a: unknown[]) => console.warn(...a)),
       error: (...a: unknown[]) => console.error(...a),
     },
   };
@@ -196,10 +210,12 @@ function loadBridge(opts: {
     outDir,
     window: fakeWindow,
     document: fakeDocument,
+    clipboard: sandbox.navigator.clipboard,
     windowListeners,
     docListeners,
     docElements,
     parentMessages,
+    reapply: (mod: any) => mod.apply(opts.ctx),
     emitWin,
     emitDoc,
     /** 执行 factory 并返回 module.exports（应用实例）；opts.ctx 存在时同时调用 apply(ctx) 注入 DSH 上下文 */
@@ -211,6 +227,587 @@ function loadBridge(opts: {
     },
   };
 }
+
+// Node 没有浏览器的用户输入源。在原生 Event 实例上模拟浏览器分派的目标和可信标志。
+function activation(type = 'click', extra: Record<string, unknown> = {}) {
+  const event = new Event(type, { cancelable: true });
+  const target = { closest: (selector: string) => selector.startsWith('button') ? target : null };
+  for (const [key, value] of Object.entries({ target, isTrusted: true, button: 0, ...extra })) {
+    Object.defineProperty(event, key, { value });
+  }
+  return event;
+}
+
+test('同 token 和根的重复 hello、重握手和插件重挂只注册并打开一次工作区', async () => {
+  const calls: string[] = [];
+  let dispose!: () => void;
+  const services = new Map<string, unknown>([
+    ['workspaces', { create: async ({ path }: { path: string }) => {
+      calls.push('create ' + path);
+      return { workspaceId: 'one' };
+    } }],
+    ['uiWorkspace', { openWorkspace: async (id: string) => { calls.push('open ' + id); } }],
+  ]);
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    ctx: {
+      get: (name: string) => services.get(name),
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  try {
+    const mod = b.apply();
+    const hello = { kind: 'bridgeHello', token: 't', generation: 't:1', workspaceRoot: '/proj', bootstrapWorkspace: true };
+    // 列表就绪后、发起注册前卸载，重挂时仍须处理同一绑定请求。
+    b.emitWin('message', hello);
+    dispose();
+    b.reapply(mod);
+    b.emitWin('message', hello);
+    b.emitWin('message', hello);
+    await new Promise(resolve => setImmediate(resolve));
+    b.emitWin('message', { ...hello, generation: 't:2' });
+    dispose();
+    b.reapply(mod);
+    b.emitWin('message', { ...hello, generation: 't:3' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create /proj', 'open one']);
+    assert.equal(b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck').length, 1);
+    b.emitWin('message', { ...hello, token: 'next', generation: 'next:1' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create /proj', 'open one', 'create /proj', 'open one']);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('注册和打开工作区期间分别重挂，只由当前挂载接续操作和回执', async (t) => {
+  let register!: (view: { workspaceId: string }) => void;
+  const registration = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+  let finish!: () => void;
+  const opening = new Promise<void>(resolve => { finish = resolve; });
+  const calls: string[] = [];
+  let dispose!: () => void;
+  const services = new Map<string, unknown>([
+    ['workspaces', { create() { calls.push('create'); return registration; } }],
+    ['uiWorkspace', { openWorkspace() { calls.push('旧挂载打开'); } }],
+  ]);
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    ctx: {
+      get: (name: string) => services.get(name),
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+  const mod = b.apply();
+  const hello = () => b.emitWin('message', {
+    kind: 'bridgeHello', token: 't', workspaceRoot: '/proj', bootstrapWorkspace: true,
+  });
+  const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+  hello();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['create']);
+  dispose();
+  services.set('uiWorkspace', { openWorkspace(id: string) { calls.push('open ' + id); return opening; } });
+  b.reapply(mod);
+  hello();
+  hello();
+  register({ workspaceId: 'one' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['create', 'open one']);
+  assert.equal(acks().length, 0);
+  dispose();
+  b.reapply(mod);
+  hello();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(acks().length, 0);
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: true }]);
+  hello();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['create', 'open one']);
+  assert.equal(acks().length, 1);
+});
+
+test('同页替换工厂接续注册与导航，只有当前挂载回执，取消后不抢回选择', async (t) => {
+  for (const canceled of [false, true]) {
+    let register!: (view: { workspaceId: string }) => void;
+    const registration = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+    let finish!: () => void;
+    const opening = new Promise<void>(resolve => { finish = resolve; });
+    let dispose!: () => void;
+    let selected = 'previous';
+    const calls: string[] = [];
+    const services = new Map<string, unknown>([
+      ['workspaces', { create() { calls.push('create'); return registration; } }],
+      ['uiWorkspace', { openWorkspace() { calls.push('stale'); } }],
+    ]);
+    const b = loadBridge({
+      fetch: async () => jsonResponse({}),
+      ctx: {
+        get: (name: string) => services.get(name),
+        effect(register: () => () => void) { dispose = register(); },
+      },
+    });
+    t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+    const hello = () => b.emitWin('message', {
+      kind: 'bridgeHello', token: 't', workspaceRoot: '/proj', bootstrapWorkspace: true,
+    });
+    const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+    b.apply();
+    hello();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create']);
+    dispose();
+    services.set('uiWorkspace', {
+      selection: { getSnapshot: () => ({ sessionId: selected }) },
+      connectWorkspace() { throw new Error('不得绕开导航直接连接'); },
+      async openWorkspace(...[id, beforeOpen]: [string, (id: string) => void]) {
+        calls.push('open ' + id);
+        await opening;
+        if (canceled) return;
+        beforeOpen('blank');
+        selected = 'blank';
+      },
+    });
+    b.apply();
+    hello();
+    register({ workspaceId: 'one' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create', 'open one']);
+    assert.equal(acks().length, 0);
+    dispose();
+    // 即使接手的是旧版接口，也须使用发起导航的服务所给出的结果。
+    services.set('uiWorkspace', { openWorkspace() { calls.push('duplicate'); } });
+    b.apply();
+    hello();
+    hello();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(acks().length, 0);
+    if (canceled) selected = 'user-choice';
+    finish();
+    if (canceled) {
+      dispose();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(acks().length, 0, '没有当前挂载时不得回执');
+      services.delete('uiWorkspace'); // 已发起的导航即使没有新服务也只接续原结果。
+      b.apply();
+      hello();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(selected, canceled ? 'user-choice' : 'blank');
+    assert.deepEqual(plain(acks()), [canceled
+      ? { kind: 'workspaceBootstrapAck', ok: false, reason: 'workspace navigation canceled' }
+      : { kind: 'workspaceBootstrapAck', ok: true }]);
+    hello();
+    dispose();
+    b.apply();
+    hello();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create', 'open one']);
+    assert.equal(acks().length, 1);
+  }
+});
+
+test('同页新工厂接手注册后，导航只用当前服务与已包含目标的就绪列表', async (t) => {
+  for (const stage of ['列表替换', '列表超时', '仅替换导航服务', '服务缺失后注入']) {
+    let register!: (view: { workspaceId: string }) => void;
+    const registration = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+    const calls: string[] = [];
+    const services = new Map<string, object>([
+      ['workspaces', { create() { calls.push('create'); return registration; } }],
+      ['uiWorkspace', { openWorkspace() { calls.push('stale'); } }],
+    ]);
+    let dispose!: () => void;
+    let inject!: () => void;
+    let now = 0;
+    let nextId = 0;
+    const timers = new Map<number, () => void>();
+    const tick = () => { for (const cb of [...timers.values()]) cb(); };
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const b = loadBridge({
+      fetch: async () => jsonResponse({}),
+      intervals: {
+        now: () => now,
+        setInterval(cb, ms) {
+          assert.equal(ms, 100);
+          timers.set(++nextId, cb);
+          return nextId;
+        },
+        clearInterval(id) { timers.delete(id); },
+      },
+      ctx: {
+        get(name: string) {
+          const service = services.get(name);
+          return service && { ...service }; // Cordis 不保证多次读取返回同一个代理。
+        },
+        inject(_names: string[], ready: () => void) { inject = ready; },
+        effect(register: () => () => void) { dispose = register(); },
+      },
+    });
+    t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+    const hello = () => b.emitWin('message', {
+      kind: 'bridgeHello', token: 't', workspaceRoot: '/proj', bootstrapWorkspace: true,
+    });
+    const mount = () => {
+      b.apply();
+      hello();
+    };
+    const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+    const assertPending = () => {
+      assert.deepEqual(calls, ['create'], stage);
+      assert.equal(acks().length, 0, stage);
+    };
+    mount();
+    await flush();
+    assertPending();
+    dispose();
+    const waitForLists = stage.startsWith('列表');
+    let phase = waitForLists ? 'pending' : 'ready';
+    let items = [{ workspaceId: 'one' }];
+    services.set('workspaces', {
+      list: { getSnapshot: () => ({ phase, items }) },
+      create() { calls.push('duplicate'); return registration; },
+    });
+    mount();
+    await flush();
+    const navigation = { openWorkspace(id: string) { calls.push('open ' + id); } };
+    if (stage === '仅替换导航服务') services.set('uiWorkspace', navigation);
+    if (stage === '服务缺失后注入') services.delete('uiWorkspace');
+    register({ workspaceId: 'one' });
+    await flush();
+    if (waitForLists) {
+      assertPending();
+      assert.equal(timers.size, 1);
+      phase = 'ready';
+      items = [{ workspaceId: 'other' }];
+      tick();
+      await flush();
+      assertPending();
+      // 轮询读到目标后、等待方恢复前，另一个服务又被替换。
+      now = 3900;
+      items = [{ workspaceId: 'one' }];
+      tick();
+      let sessionPhase = 'pending';
+      services.set('sessions', { list: { getSnapshot: () => ({ phase: sessionPhase }) } });
+      services.set('uiWorkspace', navigation);
+      inject();
+      inject();
+      await flush();
+      assertPending();
+      assert.equal(timers.size, 1);
+      if (stage === '列表超时') {
+        now = 4000;
+        tick();
+        await flush();
+        assert.equal(timers.size, 0);
+        assert.deepEqual(calls, ['create']);
+        assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: false, reason: 'workspace lists not ready' }]);
+        sessionPhase = 'ready';
+        inject();
+        inject();
+        await flush();
+        assert.deepEqual(calls, ['create']);
+        assert.equal(acks().length, 1);
+        hello();
+        await flush();
+        assert.deepEqual(calls, ['create', 'open one']);
+        assert.deepEqual(acks().map(m => m.ok), [false, true]);
+        continue;
+      }
+      sessionPhase = 'ready';
+      tick();
+    } else if (stage === '服务缺失后注入') {
+      assertPending();
+      services.set('uiWorkspace', navigation);
+      inject();
+      inject();
+    }
+    await flush();
+    assert.equal(timers.size, 0, stage);
+    assert.deepEqual(calls, ['create', 'open one'], stage);
+    assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: true }], stage);
+  }
+});
+
+test('工作区绑定按页面、token 和根目录隔离，旧版单参数导航仍可完成', async (t) => {
+  for (let page = 0; page < 2; page++) {
+    const calls: string[] = [];
+    let dispose!: () => void;
+    const services = new Map<string, unknown>([
+      ['workspaces', { create({ path }: { path: string }) { calls.push('create ' + path); return { workspaceId: path }; } }],
+      ['uiWorkspace', { openWorkspace(id: string) { calls.push('open ' + id); } }],
+    ]);
+    const b = loadBridge({
+      fetch: async () => jsonResponse({}),
+      ctx: {
+        get: (name: string) => services.get(name),
+        effect(register: () => () => void) { dispose = register(); },
+      },
+    });
+    t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+    const targets = page === 0 ? [['t', '/proj']] : [['t', '/proj'], ['next', '/proj'], ['next', '/other']];
+    for (const [token, workspaceRoot] of targets) {
+      if (calls.length) dispose();
+      b.apply();
+      b.emitWin('message', { kind: 'bridgeHello', token, workspaceRoot, bootstrapWorkspace: true });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.deepEqual(calls, targets.flatMap(([, root]) => ['create ' + root, 'open ' + root]));
+    const acks = b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+    assert.deepEqual(acks.map(m => m.ok), targets.map(() => true));
+  }
+});
+
+test('工作区注册或打开失败后仅重试失败步骤，过期请求不得打开或回执', async (t) => {
+  let register!: (view: { workspaceId: string }) => void;
+  const pending = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+  let creates = 0;
+  const opened: string[] = [];
+  const services = new Map<string, unknown>([
+    ['workspaces', { async create() {
+      if (++creates === 1) return pending;
+      if (creates === 2) throw new Error('registration failed');
+      return { workspaceId: 'new' };
+    } }],
+    ['uiWorkspace', { async openWorkspace(id: string) {
+      opened.push(id);
+      if (opened.length <= 2) throw new Error('open failed');
+    } }],
+  ]);
+  let dispose!: () => void;
+  let inject!: () => void;
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    ctx: {
+      get: (name: string) => services.get(name),
+      inject(_names: string[], ready: () => void) { inject = ready; },
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+  b.apply();
+  const hello = (token: string) => b.emitWin('message', {
+    kind: 'bridgeHello', token, workspaceRoot: '/proj', bootstrapWorkspace: true,
+  });
+  const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+  hello('old');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 1);
+  hello('new');
+  register({ workspaceId: 'old' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, []);
+  assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: registration failed' }]);
+  inject();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 2);
+  assert.deepEqual(opened, []);
+  assert.equal(acks().length, 1);
+  hello('new');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new']);
+  assert.deepEqual(plain(acks()[1]), { kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: open failed' });
+  inject();
+  inject();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new']);
+  assert.equal(acks().length, 2);
+  hello('new');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new', 'new']);
+  assert.deepEqual(plain(acks()[2]), { kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: open failed' });
+  dispose();
+  b.apply();
+  hello('new');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new', 'new', 'new']);
+  assert.deepEqual(acks().map(m => m.ok), [false, false, false, true]);
+});
+
+test('精确打开相对路径时，已选会话缺少 cwd 不得回落到工作区根', (t) => {
+  let selected = 'B';
+  const byId: Record<string, { cwd: string }> = { A: { cwd: '/A' } };
+  let service: any;
+  let dispose!: () => void;
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    openTimeout: () => {},
+    ctx: {
+      uiWorkspace: { selection: { getSnapshot: () => ({ sessionId: selected }) } },
+      sessions: { list: { getSnapshot: () => ({ byId }) } },
+      reflect: { provide(_name: string, value: unknown) { service = value; return () => {}; } },
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+  b.apply();
+  b.emitWin('message', { kind: 'bridgeHello', token: 't', generation: 't:1', exactOpenFile: 1, workspaceRoot: '/A' });
+  const relative = { kind: 'file', path: 'same.ts' };
+  const opens = () => b.parentMessages.filter(m => m.kind === 'openFile');
+  const event = activation('keydown', { key: 'Enter' });
+  assert.equal(service.tryOpen(relative, event), false);
+  assert.equal(event.defaultPrevented, false);
+  assert.equal(service.tryOpen({ ...relative, sessionId: 'B' }, activation()), false);
+  assert.equal(opens().length, 0);
+  assert.equal(service.tryOpen({ ...relative, cwd: '/explicit' }, activation()), true);
+  assert.equal(service.tryOpen({ ...relative, path: '/abs/same.ts' }, activation()), true);
+  byId.B = { cwd: '/B' };
+  assert.equal(service.tryOpen(relative, event), true);
+  selected = '';
+  assert.equal(service.tryOpen(relative, activation()), true);
+  assert.deepEqual(opens().map(m => m.request.cwd), ['/explicit', undefined, '/B', undefined]);
+  for (const { requestId } of opens()) b.emitWin('message', { kind: 'openFileAck', generation: 't:1', requestId, ok: true });
+});
+
+test('Cordis 注册抛错时恢复工厂绑定，同一模块可重新挂载和卸载', (t) => {
+  const fetch = async () => jsonResponse({});
+  const b = loadBridge({ fetch });
+  t.after(() => rmSync(b.outDir, { recursive: true, force: true }));
+  const writeText = b.clipboard.writeText = async () => {};
+  const mod = b.apply();
+  const conflict = new Error('service already registered');
+  let fail = true;
+  let dispose!: () => void;
+  let service: any;
+  const ctx = {
+    reflect: { provide(_name: string, value: unknown) {
+      if (fail) throw conflict;
+      service = value;
+      return () => { service = undefined; };
+    } },
+    effect(register: () => () => void) { dispose = register(); },
+  };
+  const assertRestored = () => {
+    assert.equal(b.window.fetch, fetch);
+    assert.equal(b.clipboard.writeText, writeText);
+    for (const listeners of [...b.windowListeners.values(), ...b.docListeners.values()]) assert.equal(listeners.size, 0);
+  };
+  assert.notEqual(b.window.fetch, fetch);
+  assert.notEqual(b.clipboard.writeText, writeText);
+  assert.throws(() => mod.apply(ctx), (err: unknown) => err === conflict);
+  assertRestored();
+  fail = false;
+  mod.apply(ctx);
+  assert.equal(service.version, 1);
+  assert.notEqual(b.window.fetch, fetch);
+  assert.notEqual(b.clipboard.writeText, writeText);
+  assert.equal(b.windowListeners.get('message')?.size, 1);
+  assert.equal(b.docListeners.get('click')?.size, 1);
+  dispose();
+  assert.equal(service, undefined);
+  assertRestored();
+});
+
+test('Cordis 跨插件可选服务：握手、可信激活、ACK/超时单次结算、卸载', () => {
+  const services = new Map<string, any>();
+  const consumer = { get: (name: string) => services.get(name) };
+  const get = () => consumer.get('dshLocalFileOpenerV1');
+  let dispose!: () => void;
+  let timeout!: () => void;
+  const warnings: unknown[][] = [];
+  const b = loadBridge({
+    fetch: async () => jsonResponse({}),
+    warn: (...args) => warnings.push(args),
+    openTimeout: fn => { timeout = fn; },
+    ctx: {
+      reflect: { provide(name: string, service: unknown) {
+        services.set(name, service);
+        return () => services.delete(name);
+      } },
+      effect(register: () => () => void) { dispose = register(); },
+    },
+  });
+  try {
+    assert.equal(get(), undefined);
+    const originalFetch = b.window.fetch;
+    const mod = b.apply();
+    const service = get();
+    assert.equal(service.version, 1);
+    const request = { kind: 'file', path: 'a.ts', cwd: '/ws', sessionId: 's', line: 2, column: 4 };
+    const click = activation();
+    const hello = { kind: 'bridgeHello', token: 't', generation: 't:1', exactOpenFile: 1 };
+    assert.equal(service.tryOpen(request, click), false);
+    b.emitWin('message', hello, {});
+    b.emitWin('message', hello, undefined, 'vscode-webview://other');
+    b.emitWin('message', hello, undefined, 'https://example.com');
+    assert.equal(service.tryOpen(request, click), false);
+    b.emitWin('message', { kind: 'bridgeHello', token: 't' });
+    assert.equal(service.tryOpen(request, click), false);
+    b.emitWin('message', hello);
+    assert.equal(service.tryOpen(request), false);
+    assert.equal(service.tryOpen(request, { type: 'click', button: 0, isTrusted: true, target: click.target }), false);
+    const forged = Object.create(Event.prototype, Object.getOwnPropertyDescriptors({
+      type: 'click', button: 0, isTrusted: true, target: click.target, currentTarget: null,
+    }));
+    assert.equal(service.tryOpen(request, forged), false);
+    assert.equal(service.tryOpen(request, new Event('click')), false);
+    for (const extra of [{ isTrusted: false }, { button: 1 }, { ctrlKey: true }, { type: 'mousemove' },
+      { target: { closest: (selector: string) => selector === '[aria-haspopup]' } }]) {
+      assert.equal(service.tryOpen(request, activation('click', extra)), false);
+    }
+    for (const extra of [{ repeat: true }, { shiftKey: true }, { target: null }, { key: 'Escape' },
+      { target: { closest: () => true } }, { target: { closest: () => null } }]) {
+      assert.equal(service.tryOpen(request, activation('keydown', { key: 'Enter', ...extra })), false);
+    }
+    assert.equal(service.tryOpen({ ...request, endLine: 4 }, click), false);
+    const opens = () => b.parentMessages.filter(m => m.kind === 'openFile');
+    assert.equal(opens().length, 0);
+    assert.equal(service.tryOpen(request, click), true);
+    const first = opens()[0];
+    assert.equal(first.version, 2);
+    assert.deepEqual(plain(first.request), request);
+    const ack = { kind: 'openFileAck', generation: 't:1', requestId: first.requestId, ok: false, error: 'denied' };
+    b.emitWin('message', { ...ack, generation: 'old' });
+    assert.equal(warnings.length, 0);
+    b.emitWin('message', ack);
+    b.emitWin('message', ack);
+    timeout();
+    assert.equal(warnings.length, 1);
+    const enter = activation('keydown', { key: 'Enter' });
+    assert.equal(service.tryOpen({ kind: 'image', path: '/ws/photo' }, enter), true);
+    assert.ok(enter.defaultPrevented);
+    assert.equal(service.tryOpen(request, enter), false);
+    timeout();
+    b.emitWin('message', { ...ack, requestId: opens()[1].requestId });
+    assert.equal(warnings.length, 2);
+    const space = activation('keydown', { key: ' ' });
+    assert.equal(service.tryOpen(request, space), true);
+    assert.ok(space.defaultPrevented);
+    assert.equal(service.tryOpen(request, space), false);
+    b.emitWin('message', { ...ack, requestId: opens()[2].requestId, ok: true });
+    timeout();
+    assert.equal(warnings.length, 2);
+    assert.equal(opens().length, 3);
+    b.emitWin('pagehide', {});
+    assert.equal(service.tryOpen(request, activation()), false);
+    dispose();
+    assert.equal(get(), undefined);
+    assert.equal(b.window.fetch, originalFetch);
+    for (const listeners of [...b.windowListeners.values(), ...b.docListeners.values()]) assert.equal(listeners.size, 0);
+    const count = b.parentMessages.length;
+    b.emitWin('message', hello);
+    assert.equal(b.parentMessages.length, count);
+    b.reapply(mod);
+    assert.equal(b.parentMessages.at(-1).kind, 'bridgeReady');
+    assert.equal(get().tryOpen(request, activation()), false);
+    assert.equal(b.docListeners.get('click')?.size, 1);
+    assert.equal(b.windowListeners.get('message')?.size, 1);
+    b.emitWin('message', { ...hello, generation: 't:2' });
+    assert.equal(service.tryOpen(request, activation()), false);
+    assert.equal(get().tryOpen(request, activation()), true);
+    assert.equal(opens().length, 4);
+    b.emitWin('message', { ...ack, generation: 't:2', requestId: opens()[3].requestId, ok: true });
+    dispose();
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
 
 test('被拒（非视觉模型）→ 保存图片、图片改为地址重发、返回成功响应且无通知', async () => {
   const calls: { input: unknown; init: any }[] = [];
@@ -612,6 +1209,81 @@ test('Critical 回归：视觉成功路径消费缓存后，同名新图不会�
   }
 });
 
+test('右键先交给 DSH，编辑菜单在卸载和重挂后不会残留或重复', (t) => {
+  let dispose!: () => void;
+  const ctx = { effect(register: () => () => void) { dispose = register(); } };
+  const b = loadBridge({
+    fetch: async () => jsonResponse(ACCEPT_BODY),
+    ctx,
+  });
+  t.after(() => rmSync(b.outDir, { recursive: true, force: true }));
+  const capture = new Set<(ev: Event) => void>();
+  const { addEventListener, removeEventListener } = b.window;
+  b.window.addEventListener = (type: string, fn: any, useCapture: boolean) => {
+    if (type === 'contextmenu' && useCapture) capture.add(fn);
+    else addEventListener(type, fn);
+  };
+  b.window.removeEventListener = (type: string, fn: any, useCapture: boolean) => {
+    if (type === 'contextmenu' && useCapture) capture.delete(fn);
+    else removeEventListener(type, fn);
+  };
+  const menus: any[] = [];
+  const styles: any[] = [];
+  const appendTo = (nodes: any[]) => (node: any) => {
+    nodes.push(node);
+    node.remove = () => {
+      const i = nodes.indexOf(node);
+      if (i >= 0) nodes.splice(i, 1);
+    };
+  };
+  b.document.body.append = appendTo(menus);
+  b.document.head.append = appendTo(styles);
+  const create = b.document.createElement;
+  b.document.createElement = () => ({
+    ...create(), removeEventListener() {}, getBoundingClientRect: () => ({ width: 100, height: 100 }),
+  });
+  const dispatch = (target?: (ev: Event) => void) => {
+    const ev = new Event('contextmenu', { bubbles: true, cancelable: true });
+    for (const fn of capture) fn(ev);
+    if (!ev.cancelBubble) target?.(ev);
+    if (!ev.cancelBubble) b.windowListeners.get('contextmenu')?.forEach(fn => fn(ev));
+    return ev.defaultPrevented;
+  };
+
+  const mod = b.apply();
+  assert.equal(dispatch(), false, '未握手时保留浏览器菜单');
+  const hello = () => b.emitWin('message', { kind: 'bridgeHello', token: 'test' });
+  hello();
+  let opened = 0;
+  for (const stop of [true, false]) {
+    dispatch(ev => {
+      opened++;
+      ev.preventDefault();
+      if (stop) ev.stopPropagation();
+    });
+  }
+  assert.equal(opened, 2, '图片菜单和仅调用 preventDefault 的菜单都能收到事件');
+  assert.equal(menus.length, 0);
+  b.document.activeElement = { tagName: 'TEXTAREA' };
+  assert.equal(dispatch(), true);
+  assert.equal(menus.length, 1);
+  assert.equal(styles.length, 1);
+  dispose();
+  assert.equal(b.windowListeners.get('contextmenu')?.size, 0);
+  assert.equal(menus.length, 0);
+  assert.equal(styles.length, 0);
+  b.reapply(mod);
+  hello();
+  assert.equal(capture.size, 0);
+  assert.equal(b.windowListeners.get('contextmenu')?.size, 1);
+  assert.equal(dispatch(), true);
+  assert.equal(menus.length, 1);
+  assert.equal(styles.length, 1);
+  assert.equal(menus[0].style.display, 'block');
+  b.windowListeners.get('keydown')?.forEach(fn => fn({ key: 'Escape' }));
+  assert.equal(menus[0].style.display, 'none');
+});
+
 test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给扩展打开；未白名单协议只阻止导航', async () => {
   const b = loadBridge({ fetch: async () => jsonResponse(ACCEPT_BODY) });
   try {
@@ -619,10 +1291,13 @@ test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给�
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
 
     // 模拟点击 <a>：记录 preventDefault 是否被调用
-    const click = (href: string) => {
+    const click = (href: string, download = false) => {
       let prevented = false;
       const anchor: any = {
         href,
+        protocol: new URL(href).protocol,
+        origin: new URL(href).origin,
+        hasAttribute: (name: string) => name === 'download' && download,
         closest: (sel: string) => (sel === 'a' ? anchor : null),
       };
       b.emitDoc('click', { target: anchor, preventDefault: () => { prevented = true; }, stopPropagation: () => {} });
@@ -639,6 +1314,15 @@ test('issue：点击邮箱（mailto）链接 → 阻止 iframe 导航并交给�
     assert.equal(click('https://example.com/a'), true);
     assert.equal(opened().length, 2);
     assert.equal(opened()[1].url, 'https://example.com/a');
+
+    // DSH 将原图读为同源 Blob，再点击带 download 的链接。
+    b.window.location.origin = new URL(b.window.location.href).origin;
+    const blob = 'blob:http://127.0.0.1:3080/image';
+    assert.equal(click(blob, true), false, '允许浏览器下载原图');
+    assert.equal(click(blob), true, '仍阻止直接导航到 Blob');
+    assert.equal(click('blob:https://example.com/image', true), true);
+    assert.equal(click('data:text/html,x', true), true);
+    assert.equal(click('javascript:alert(1)', true), true);
 
     // 未列入白名单的显式协议：只阻止导航，不转发
     assert.equal(click('tel:10086'), true, 'tel: 必须 preventDefault');
@@ -1472,6 +2156,63 @@ test('Reload 恢复：hello 带 restoreSessionId 时用 uiWorkspace.openSession 
     assert.ok(active.includes('target-session'), '恢复后上报当前活跃会话：' + JSON.stringify(active));
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('Reload 恢复：等待列表或选择期间卸载并重挂，旧服务不得切换会话', async () => {
+  for (const stage of ['列表等待', '选择等待', '选择就绪后立即卸载']) {
+    let phase = stage === '列表等待' ? 'pending' : 'ready';
+    let current = '';
+    const opened: string[] = [];
+    let dispose!: () => void;
+    let nextId = 0;
+    const timers = new Map<number, () => void>();
+    const intervals = {
+      setInterval(cb: () => void, ms: number) {
+        assert.equal(ms, 100);
+        timers.set(++nextId, cb);
+        return nextId;
+      },
+      clearInterval(id: number) { timers.delete(id); },
+    };
+    const tick = () => { for (const cb of [...timers.values()]) cb(); };
+    const services = new Map<string, unknown>([
+      ['workspaces', { list: { getSnapshot: () => ({ phase }) } }],
+      ['uiWorkspace', {
+        selection: { getSnapshot: () => ({ sessionId: current }) },
+        openSession: (id: string) => opened.push('旧 ' + id),
+      }],
+    ]);
+    const ctx = {
+      get: (name: string) => services.get(name),
+      effect(register: () => () => void) { dispose = register(); },
+    };
+    const b = loadBridge({ fetch: async () => jsonResponse({}), ctx, intervals });
+    try {
+      const mod = b.apply();
+      const hello = { kind: 'bridgeHello', token: 'tok', restoreSessionId: 'target' };
+      b.emitWin('message', hello);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(timers.size, 1, stage);
+      phase = 'ready';
+      current = 'blank';
+      if (stage === '选择就绪后立即卸载') tick();
+      dispose();
+      assert.equal(timers.size, 0, stage);
+      services.set('uiWorkspace', {
+        selection: { getSnapshot: () => ({ sessionId: current }) },
+        openSession: (id: string) => opened.push('新 ' + id),
+      });
+      b.reapply(mod);
+      b.emitWin('message', hello);
+      for (let i = 0; i < 50; i++) tick();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(opened, ['新 target'], stage);
+      assert.equal(timers.size, 0, stage);
+    } finally {
+      dispose();
+      rmSync(b.outDir, { recursive: true, force: true });
+    }
   }
 });
 

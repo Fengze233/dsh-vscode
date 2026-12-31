@@ -7,9 +7,9 @@
 // 分工：core.js 保持纯函数、无 DOM、无 window 引用；本文件只做 DOM 事件绑定与 postMessage。
 // 额外职责（Task 复制修复 v0.2.4）：VS Code 在 macOS 上会吞掉嵌套 iframe 里的
 // Cmd+C / Cmd+V / Cmd+A 等标准快捷键与右键菜单（microsoft/vscode#129178 / #180234），
-// 因此握手成功后由本文件捕获 keydown/contextmenu：keydown 用 document.execCommand
+// 因此握手成功后由本文件捕获 keydown，用 document.execCommand
 // 模拟标准编辑命令（复制/粘贴/剪切/全选/撤销/重做），失败时经剪贴板桥接兜底；
-// contextmenu 弹出自定义右键菜单，不再依赖 VS Code 的原生菜单。
+// contextmenu 在冒泡阶段为 DSH 未处理的右键操作提供编辑菜单。
 window.__ModuleLoader__.load({
   // id 必须等于 package.json 的 name（节点侧以此作为图条目 id 与 URL 路径）
   id: "dsh-vscode-bridge",
@@ -25,6 +25,74 @@ window.__ModuleLoader__.load({
     let bridgeToken = ""; // 父页面下发的握手 token；未握手前为空，不激活任何拦截
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
     const BRIDGE_VERSION = "0.5.5";
+    let generation = "";
+    let exactOpen = false;
+    let openSequence = 0;
+    const pendingOpens = new Map();
+
+    function finishOpen(id, error) {
+      if (!pendingOpens.has(id)) return;
+      clearTimeout(pendingOpens.get(id));
+      pendingOpens.delete(id);
+      if (error) console.warn("[dsh-vscode-bridge] openFile", id, error);
+    }
+
+    function resetOpener() {
+      exactOpen = false;
+      for (const id of pendingOpens.keys()) finishOpen(id, "桥接已关闭");
+    }
+
+    const handledEvents = new WeakSet();
+    function trustedActivation(event) {
+      if (!(event instanceof Event) || event.isTrusted !== true || handledEvents.has(event)) return false;
+      // 仅检查 instanceof 会放过只有 Event 原型、没有原生事件状态的对象。
+      try { Event.prototype.composedPath.call(event); } catch { return false; }
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !event.target?.closest) return false;
+      if ([event.target, event.currentTarget].some(el => el?.closest?.('[aria-haspopup]'))) return false;
+      if (event.type === "click") return event.button === 0;
+      return event.type === "keydown" && !event.repeat && !event.isComposing
+        && (event.key === "Enter" || event.key === " ")
+        && !!event.target.closest('button:not(:disabled), a[href], [role="button"], [role="link"], [tabindex]');
+    }
+
+    function provideOpener(ctx) {
+      let active = true;
+      const dispose = ctx.reflect.provide("dshLocalFileOpenerV1", {
+        version: 1,
+        tryOpen(input, event) {
+          if (!active || !exactOpen || !bridgeToken || parent === window || parent.closed) return false;
+          if (!trustedActivation(event)) return false;
+          if (!validLocalRequest(input)) return false;
+          const { path, kind, sessionId, line, endLine, column } = input;
+          let cwd = input.cwd;
+          if (cwd === undefined && !/^(?:\/|[a-z]:[\\/])/i.test(path)) {
+            try {
+              const targetSession = sessionId ?? resolveCurrentSessionId(ctx, lastSeenSessionId);
+              cwd = resolveSessionCwd(ctx, targetSession);
+              if (targetSession && !cwd) return false;
+            } catch { return false; }
+          }
+          const request = { path, kind, sessionId, cwd, line, endLine, column };
+          if (!validLocalRequest(request)) return false;
+          const requestId = "open-" + (++openSequence);
+          pendingOpens.set(requestId, setTimeout(() => finishOpen(requestId, "等待宿主回执超时"), 10000));
+          try {
+            parent.postMessage({ kind: "openFile", version: 2, generation, requestId, request }, "*");
+          } catch (err) {
+            finishOpen(requestId, err);
+            return false;
+          }
+          handledEvents.add(event);
+          // Enter 和空格默认还会触发一次 click。只有确认接管后才取消默认动作。
+          if (event.type === "keydown") event.preventDefault();
+          return true;
+        },
+      });
+      return () => {
+        active = false;
+        return dispose();
+      };
+    }
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -50,13 +118,25 @@ window.__ModuleLoader__.load({
       });
     }
 
+    const cleanups = new Set();
+    function listen(target, type, handler, capture = false) {
+      target.addEventListener(type, handler, capture);
+      const remove = () => {
+        target.removeEventListener(type, handler, capture);
+        cleanups.delete(remove);
+      };
+      cleanups.add(remove);
+      return remove;
+    }
+
     function installClipboardBridge() {
       const clipboard = navigator.clipboard;
       if (!clipboard || typeof clipboard.writeText !== "function") return;
-      const originalWriteText = clipboard.writeText.bind(clipboard);
+      const originalWriteText = clipboard.writeText;
+      const descriptor = Object.getOwnPropertyDescriptor(clipboard, "writeText");
       const bridgedWriteText = function (text) {
         // 未握手（普通浏览器 / 桥接禁用）走原生 API；已握手走扩展宿主，绕开 VS Code 权限拦截。
-        if (bridgeToken === "") return originalWriteText(text);
+        if (bridgeToken === "") return originalWriteText.call(clipboard, text);
         return copyViaBridge(String(text));
       };
       // 先 defineProperty（可覆盖 configurable 的实例自有属性），失败再退化为直接赋值。
@@ -69,8 +149,12 @@ window.__ModuleLoader__.load({
           // 剪贴板对象完全不可改写时放弃接管：DSH 仍会走原生 API 与其 execCommand 回退。
         }
       }
+      cleanups.add(() => {
+        if (clipboard.writeText !== bridgedWriteText) return;
+        if (descriptor) Object.defineProperty(clipboard, "writeText", descriptor);
+        else delete clipboard.writeText;
+      });
     }
-    installClipboardBridge();
 
     // —— 剪贴板读桥接：供 Cmd+V 粘贴兜底 ——
     // VS Code 对 iframe 内的 execCommand('paste') 不一定放行，因此扩展宿主直接读系统剪贴板
@@ -228,8 +312,7 @@ window.__ModuleLoader__.load({
 
     // 跟踪可编辑元素的输入：beforeinput 在改动前触发，可拿到「改动前值」压入撤销栈
     function bindUndoTracking() {
-      if (bindUndoTracking.bound) return; bindUndoTracking.bound = true;
-      document.addEventListener("beforeinput", (e) => {
+      listen(document, "beforeinput", (e) => {
         if (bridgeToken === "" || programmaticWrite) return;
         const el = e.target;
         if (!isEditableElement(el) || typeof el.value !== "string") return;
@@ -247,7 +330,7 @@ window.__ModuleLoader__.load({
         }
         rec.lastTs = now;
       }, true);
-      document.addEventListener("input", (e) => {
+      listen(document, "input", (e) => {
         if (bridgeToken === "" || programmaticWrite) return;
         const el = e.target;
         if (!isEditableElement(el) || typeof el.value !== "string") return;
@@ -412,6 +495,11 @@ window.__ModuleLoader__.load({
       const style = document.createElement("style");
       style.textContent = MENU_CSS;
       document.head.append(style);
+      cleanups.add(() => {
+        style.remove();
+        menuEl?.remove();
+        menuEl = menuCopyBtn = menuPasteBtn = menuCutBtn = menuUndoBtn = menuRedoBtn = null;
+      });
       menuEl = document.createElement("div");
       menuEl.id = "dsh-bridge-menu";
       menuEl.setAttribute("role", "menu");
@@ -419,7 +507,7 @@ window.__ModuleLoader__.load({
         const b = document.createElement("button");
         b.textContent = label;
         b.setAttribute("role", "menuitem");
-        b.addEventListener("click", () => menuAction(cmd));
+        listen(b, "click", () => menuAction(cmd));
         return b;
       };
       const sep = () => {
@@ -438,7 +526,7 @@ window.__ModuleLoader__.load({
       menuEl.append(menuCopyBtn, menuPasteBtn, menuCutBtn, menuSelectAllBtn, sep(), menuUndoBtn, menuRedoBtn);
       document.body.append(menuEl);
       // 菜单自身点击不冒泡到"关闭菜单"的全局监听
-      menuEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+      listen(menuEl, "pointerdown", (e) => e.stopPropagation());
       return menuEl;
     }
 
@@ -487,7 +575,9 @@ window.__ModuleLoader__.load({
       if (sessionCwd === undefined) {
         console.log("[dsh-vscode-bridge] openFile without session cwd:", cwdMiss);
       }
-      parent.postMessage(build(filePath, sessionCwd, cwdMiss), "*");
+      const message = build(filePath, sessionCwd, cwdMiss);
+      if (generation) message.generation = generation;
+      parent.postMessage(message, "*");
     }
 
     function postOpenFile(filePath, sessionId) {
@@ -531,6 +621,7 @@ window.__ModuleLoader__.load({
      * blob: 只有 iframe 自己读得到（扩展宿主拿不到浏览器 blob），所以必须在这里 fetch。
      */
     async function postImageToVscode(img, button) {
+      const epoch = generation;
       let alt = "";
       try {
         alt = (img.getAttribute && img.getAttribute("alt")) || (button && button.getAttribute && button.getAttribute("aria-label")) || "";
@@ -548,9 +639,11 @@ window.__ModuleLoader__.load({
           const blob = await res.blob();
           dataUrl = await blobToDataUrl(blob);
         }
-        parent.postMessage({ kind: "openImage", dataUrl, alt: String(alt || "") }, "*");
+        if (!bridgeToken || generation !== epoch) return;
+        parent.postMessage({ kind: "openImage", ...(epoch ? { generation: epoch } : {}), dataUrl, alt: String(alt || "") }, "*");
       } catch (err) {
-        parent.postMessage({ kind: "imageOpenFailed", message: String(err && err.message ? err.message : err) }, "*");
+        if (!bridgeToken || generation !== epoch) return;
+        parent.postMessage({ kind: "imageOpenFailed", ...(epoch ? { generation: epoch } : {}), message: String(err && err.message ? err.message : err) }, "*");
       }
     }
 
@@ -590,7 +683,7 @@ window.__ModuleLoader__.load({
 
     // —— DOM 拦截：外链与文件入口（markdown 文件名 / produced 芯片 / present 卡片 / 本轮改动卡片）点击 → postMessage 转发给父页面（扩展） ——
     function bindLinkInterception() {
-      document.addEventListener("click", (e) => {
+      listen(document, "click", (e) => {
         if (bridgeToken === "") return; // 未握手（普通浏览器打开）不激活
         const target = e.target;
         if (!target || typeof target.closest !== "function") return;
@@ -599,11 +692,16 @@ window.__ModuleLoader__.load({
         // 因此统一拦截：白名单协议转发给扩展打开，其余显式协议只阻止导航。
         const anchor = target.closest("a");
         if (anchor) {
+          // DSH 下载原件时会点击临时链接。仅放行同源 Blob 下载，仍拦截普通导航。
+          if (anchor.protocol === "blob:" && anchor.hasAttribute("download") &&
+              anchor.origin !== "null" && anchor.origin === window.location.origin) return;
           const action = anchorClickAction(anchor.href);
           if (action === "open") {
             e.preventDefault();
             e.stopPropagation();
-            parent.postMessage(buildOpenExternalMessage(anchor.href), "*");
+            const message = buildOpenExternalMessage(anchor.href);
+            if (generation) message.generation = generation;
+            parent.postMessage(message, "*");
             return;
           }
           if (action === "block") {
@@ -691,27 +789,42 @@ window.__ModuleLoader__.load({
       void handleEditCommand(cmd);
     }
 
-    // —— contextmenu 拦截：弹出自定义右键菜单（VS Code 不向 iframe 弹原生菜单） ——
+    // DSH 的图片、文件等菜单先处理事件，编辑菜单只在冒泡到 window 后兜底。
     function onContextMenu(e) {
-      if (bridgeToken === "") return; // 未握手（普通浏览器）保留原生右键菜单
+      if (bridgeToken === "" || e.defaultPrevented) return;
       e.preventDefault();
       e.stopPropagation();
       showMenuAt(e.clientX, e.clientY);
     }
 
     // —— 接收父页面消息：握手 + 剪贴板回执 ——
+    function fromPanel(e) {
+      if (e.source !== parent || parent === window || !e.origin || e.origin === "null") return false;
+      // 即使来源策略隐藏了 URL，Chromium 仍提供直接父页面的来源。
+      const ancestor = window.location.ancestorOrigins?.[0] || document.referrer;
+      if (!ancestor) return false;
+      try {
+        const url = new URL(ancestor);
+        if (url.protocol === "vscode-webview:") return !!url.host && e.origin === "vscode-webview://" + url.host;
+        return url.protocol === "https:" && url.hostname.endsWith(".vscode-cdn.net") && e.origin === url.origin;
+      } catch { return false; }
+    }
     function onParentMessage(e) {
-      if (e.source !== parent || parent === window) return;
+      if (!fromPanel(e)) return;
       const d = e.data;
       if (!d || typeof d !== "object") return;
       // 握手：父页面下发 { kind: 'bridgeHello', token }，校验非空后回执 bridgeAck
       if (d.kind === "bridgeHello" && typeof d.token === "string" && d.token !== "") {
+        const next = typeof d.generation === "string" ? d.generation : "";
+        if (generation !== next || bridgeToken !== d.token || d.exactOpenFile !== 1) resetOpener();
+        generation = next;
         bridgeToken = d.token;
         imageFallbackEnabled = d.imageFallback === true; // v0.3.0：非视觉模型图片降级开关（随 hello 下发）
         // v0.5.1：新开编辑区标签页时绑定 VS Code 工作区（恢复的标签页不会带 bootstrapWorkspace=true）。
-        // hello 每 250ms 重发一次，noteWorkspaceBootstrap 内部只认第一次。
+        // hello 每 250ms 重发一次，同 token 和根复用在途操作。
         // Reload Window 恢复：hello 带 restoreSessionId 时优先恢复该会话，不再请求工作区空白会话。
         if (typeof d.restoreSessionId === "string" && d.restoreSessionId !== "") {
+          workspaceBootstrap = null;
           noteRestoreSession(d);
         } else {
           noteWorkspaceBootstrap(d);
@@ -720,11 +833,10 @@ window.__ModuleLoader__.load({
         // 诊断日志：页面可据此确认握手成功与降级开关状态（排查“图片上传不生效”用）
         console.log("[dsh-vscode-bridge] handshake ok, v" + BRIDGE_VERSION + ", imageFallback=" + imageFallbackEnabled);
         // 附件图片捕获已由工厂期常驻绑定（bindImageCapture），此处仅刷新开关即可生效
-        // 回执统一用 core.js 的 buildSyncWorkspaceAck 构造，形状与工作区同步回执一致
-        // （{ kind: 'bridgeAck', ok }，不带 token 字段）；顶层 webview 靠 origin + source
-        // 校验消息来源，按 { kind: 'bridgeAck', ok } 解析，避免同 kind 两种形状。
-        // 回执携带桥接版本：扩展侧日志据此直接确认页面里跑的是哪个版本的桥接代码
-        parent.postMessage(buildSyncWorkspaceAck(true, undefined, BRIDGE_VERSION), "*");
+        const ack = buildSyncWorkspaceAck(true, undefined, BRIDGE_VERSION);
+        if (generation) ack.generation = generation;
+        parent.postMessage(ack, "*");
+        exactOpen = !!generation && d.exactOpenFile === 1;
         // 焦点环：握手后补报一次当前焦点状态（异步，不改变 bridgeAck 的同步时序）
         setTimeout(() => {
           try {
@@ -733,6 +845,10 @@ window.__ModuleLoader__.load({
             /* 忽略 */
           }
         }, 0);
+        return;
+      }
+      if (d.kind === "openFileAck" && d.generation === generation && typeof d.ok === "boolean") {
+        finishOpen(d.requestId, d.ok ? null : d.error || "宿主拒绝打开");
         return;
       }
       // 下行：把引用文本插入输入框（编辑器右键「添加到对话」）。无论成败都回执，
@@ -893,15 +1009,14 @@ window.__ModuleLoader__.load({
     // DOM 附件捕获：change(文件选择)/drop(拖拽)/paste(粘贴) 三路，捕获阶段先于 DSH 处理器
     // 注：本函数在握手成功时由 hello 分支调用（绑定一次即常驻，内部用开关过滤）
     function bindImageCapture() {
-      if (bindImageCapture.bound) return; bindImageCapture.bound = true;
-      document.addEventListener("change", (e) => {
+      listen(document, "change", (e) => {
         const t = e.target;
         if (t && t.files) { for (const f of Array.from(t.files)) captureImageFile(f); }
       }, true);
-      document.addEventListener("drop", (e) => {
+      listen(document, "drop", (e) => {
         if (e.dataTransfer && e.dataTransfer.files) { for (const f of Array.from(e.dataTransfer.files)) captureImageFile(f); }
       }, true);
-      document.addEventListener("paste", (e) => {
+      listen(document, "paste", (e) => {
         if (e.clipboardData && e.clipboardData.items) {
           for (const it of Array.from(e.clipboardData.items)) {
             if (it.kind === "file") { const f = it.getAsFile(); if (f) captureImageFile(f); }
@@ -914,18 +1029,18 @@ window.__ModuleLoader__.load({
     function saveImageViaBridge(b64, name, requestId) {
       return new Promise((resolve) => {
         const timer = setTimeout(() => {
-          window.removeEventListener("message", onAck);
+          remove();
           resolve(null);
         }, 5000);
         function onAck(e) {
-          if (e.source !== parent) return;
+          if (!fromPanel(e)) return;
           const parsed = parseSaveImageAck(e.data, requestId);
           if (!parsed) return;
           clearTimeout(timer);
-          window.removeEventListener("message", onAck);
+          remove();
           resolve(parsed.ok && parsed.path ? parsed.path : null);
         }
-        window.addEventListener("message", onAck);
+        const remove = listen(window, "message", onAck);
         parent.postMessage(buildSaveImageRequest(requestId, name, b64, undefined), "*");
       });
     }
@@ -1240,7 +1355,9 @@ window.__ModuleLoader__.load({
      * 否则才取 Host 的 diff 作为回退（之后仍会尝试全文快照，再退回 git 基线）。
      */
     async function openChangedEntry(filePath, turn, clickedSessionId) {
+      const epoch = generation;
       const ref = await locateTurnEntry(filePath, turn, clickedSessionId);
+      if (!bridgeToken || epoch !== generation) return;
       if (ref === null) {
         postOpenDiff(filePath, clickedSessionId);
         return;
@@ -1250,6 +1367,7 @@ window.__ModuleLoader__.load({
         return;
       }
       const diff = await fetchChangesDiff(ref.sessionId, ref.seq, ref.index);
+      if (!bridgeToken || epoch !== generation) return;
       postOpenDiffWith(filePath, diff, ref, clickedSessionId);
     }
 
@@ -1290,8 +1408,9 @@ window.__ModuleLoader__.load({
     // 以「原文 + 图片地址」重发，并用重发成功响应顶替被拒响应返回给 DSH——
     // 用户视角：图片照常发出、模型正常回答，全程无感知，不再弹"不支持图像输入"报错。
     function interceptPromptFetch() {
-      const origFetch = window.fetch.bind(window);
-      window.fetch = async (input, init) => {
+      const original = window.fetch;
+      const origFetch = original.bind(window);
+      const intercept = async (input, init) => {
         const summary = bridgeToken === "" ? null : changesSummaryCoords(input);
         const isGet = !init || init.method === undefined || String(init.method).toUpperCase() === "GET";
         let res;
@@ -1390,12 +1509,17 @@ window.__ModuleLoader__.load({
         } catch {}
         return res;
       };
+      window.fetch = intercept;
+      cleanups.add(() => { if (window.fetch === intercept) window.fetch = original; });
     }
 
     // 页面卸载清理：删除本次已由本页落盘的缓存图片（避免长期占用工作区存储）
     function bindPageCleanup() {
-      window.addEventListener("pagehide", () => {
+      listen(window, "pagehide", () => {
         flushAllBatches("页面卸载");
+        resetOpener();
+        workspaceBootstrap = null;
+        bridgeToken = "";
       });
     }
 
@@ -1410,39 +1534,59 @@ window.__ModuleLoader__.load({
     // （复用）空白会话；重载恢复的标签页由扩展侧下发 bootstrapWorkspace=false，不触发。
     // 依赖 DSH 客户端服务 workspaces（注册/查询）与 uiWorkspace（切换并打开空白会话）；
     // 老版本 DSH 没有这两个服务时静默降级，不影响文件/剪贴板等既有桥接能力。
-    let pendingWorkspaceBootstrapRoot = null; // 待执行的工作区根（一次性）
-    let workspaceServices = null; // { workspaces, uiWorkspace, sessions }
+    let workspaceBootstrap = null; // 当前握手的请求，卸载或切换目标后旧请求失效
+    // 仅用作会话恢复的挂载标记。工作区绑定的两个阶段分别读取当前服务。
+    let workspaceServices = null;
     const WORKSPACE_BOOTSTRAP_TIMEOUT_MS = 4000; // 等 DSH 列表就绪的上限
 
-    /** 从 bridgeHello 取绑定请求（hello 会重发，这里只认第一次） */
+    // rc.4 替换插件会重新执行 factory。只在同一文档内交接最近一项操作，
+    // 匹配键留在闭包中，交接对象只含工作区 ID 和导航结果的 Promise 或完成标记。
+    function pageWorkspaceBinding(key) {
+      const slot = Symbol.for("dsh-vscode-bridge.workspaceBinding.v1");
+      if (!Object.hasOwn(document, slot)) {
+        let currentKey;
+        let binding;
+        Object.defineProperty(document, slot, {
+          value(nextKey) {
+            if (currentKey !== nextKey) {
+              currentKey = nextKey;
+              binding = {};
+            }
+            return binding;
+          },
+        });
+      }
+      return document[slot](key);
+    }
+
+    /** 仅保留最近一次握手的绑定请求，服务尚未就绪时仍可稍后执行。 */
     function noteWorkspaceBootstrap(data) {
-      if (pendingWorkspaceBootstrapRoot !== null) return;
       const root = workspaceBootstrapRoot(data);
-      if (root === null) return;
-      pendingWorkspaceBootstrapRoot = root;
+      if (root === null) {
+        workspaceBootstrap = null;
+        return;
+      }
+      const binding = pageWorkspaceBinding(JSON.stringify([bridgeToken, root]));
+      if (workspaceBootstrap?.binding !== binding) workspaceBootstrap = { root, binding };
       maybeBootstrapWorkspace();
     }
 
     /** 服务与请求都就绪时执行一次绑定 */
     function maybeBootstrapWorkspace() {
-      if (pendingWorkspaceBootstrapRoot === null) return;
-      const services = resolveWorkspaceServices();
-      if (services === null) return; // 服务未就绪：等 ctx.inject 回调再次调用
-      const root = pendingWorkspaceBootstrapRoot;
-      pendingWorkspaceBootstrapRoot = null; // 一次性
-      void bindWorkspace(root, services);
+      const request = workspaceBootstrap;
+      if (!dshCtx || !request || request.started || request.binding.done) return;
+      request.started = true;
+      void bindWorkspace(request);
     }
 
     /** 取工作区相关服务；缺失（老版本 DSH）时返回 null → 自动降级为无操作 */
     function resolveWorkspaceServices() {
-      if (workspaceServices !== null) return workspaceServices;
       if (!dshCtx || typeof dshCtx.get !== "function") return null;
       try {
         const workspaces = dshCtx.get("workspaces");
         const uiWorkspace = dshCtx.get("uiWorkspace");
         if (!workspaces || !uiWorkspace) return null;
-        workspaceServices = { workspaces, uiWorkspace, sessions: dshCtx.get("sessions") };
-        return workspaceServices;
+        return { workspaces, uiWorkspace, sessions: dshCtx.get("sessions") };
       } catch (err) {
         console.warn("[dsh-vscode-bridge] workspace services unavailable", err);
         return null;
@@ -1459,48 +1603,126 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** 等 workspaces/sessions 列表就绪：connectBlank 才能复用空白会话，不会每开一页新建会话 */
-    function waitForWorkspaceLists(services, timeoutMs) {
-      const ready = () => workspaceListsReady(
-        services.workspaces ? listPhase(services.workspaces.list) : undefined,
-        services.sessions ? listPhase(services.sessions.list) : undefined,
-      );
-      if (ready()) return Promise.resolve();
+    /** 就绪、超时或卸载都结束等待。调用方在 await 后核对挂载周期。 */
+    function waitForStartup(ready, deadline = Date.now() + WORKSPACE_BOOTSTRAP_TIMEOUT_MS) {
+      if (ready() || Date.now() >= deadline) return Promise.resolve();
       return new Promise((resolve) => {
-        const startedAt = Date.now();
+        const finish = () => {
+          clearInterval(timer);
+          cleanups.delete(finish);
+          resolve();
+        };
         const timer = setInterval(() => {
-          if (ready() || Date.now() - startedAt >= timeoutMs) {
-            clearInterval(timer);
-            resolve();
-          }
+          if (ready() || Date.now() >= deadline) finish();
         }, 100);
+        cleanups.add(finish);
       });
     }
 
+    /** 等 workspaces/sessions 列表就绪，便于复用空白会话。 */
+    function waitForWorkspaceLists(services) {
+      return waitForStartup(() => workspaceListsReady(
+        services.workspaces ? listPhase(services.workspaces.list) : undefined,
+        services.sessions ? listPhase(services.sessions.list) : undefined,
+      ));
+    }
+
+    function bindingListsReady(services, workspaceId) {
+      try {
+        const workspaces = services.workspaces.list?.getSnapshot?.();
+        const sessions = services.sessions?.list?.getSnapshot?.();
+        if (!workspaceListsReady(workspaces?.phase, sessions?.phase)) return false;
+        // rc.4 的 connectBlank 按 ID 在当前快照中查找，ready 不保证已收到注册结果。
+        return !workspaceId || !Array.isArray(workspaces?.items)
+          || workspaces.items.some(item => item.workspaceId === workspaceId);
+      } catch {
+        return false;
+      }
+    }
+
+    async function openWorkspaceSession(uiWorkspace, workspaceId) {
+      // rc.4 被新导航取代或服务卸载时正常返回，但不会调用 beforeOpen。
+      // 兼容只提供 openWorkspace 的旧服务，不依赖代理或包装函数的形参数量。
+      const legacy = typeof uiWorkspace.connectWorkspace !== "function"
+        && typeof uiWorkspace.selection?.getSnapshot !== "function";
+      let opened = false;
+      await uiWorkspace.openWorkspace(workspaceId, () => { opened = true; });
+      return opened || legacy;
+    }
+
     /** 注册（幂等）VS Code 工作区并打开它的空白会话；失败只记日志，绝不打扰用户 */
-    async function bindWorkspace(root, services) {
+    async function bindWorkspace(request) {
+      const { root, binding } = request;
+      let opening = binding.opening;
+      let workspaceId;
+      let deadline;
       let ok = false;
       let reason = "";
       try {
-        const { workspaces, uiWorkspace } = services;
-        if (workspaces && typeof workspaces.create === "function"
-          && uiWorkspace && typeof uiWorkspace.openWorkspace === "function") {
-          await waitForWorkspaceLists(services, WORKSPACE_BOOTSTRAP_TIMEOUT_MS);
-          const view = await workspaces.create({ path: root });
-          const workspaceId = view && view.workspaceId;
-          if (typeof workspaceId === "string" && workspaceId !== "") {
-            await uiWorkspace.openWorkspace(workspaceId);
-            ok = true;
-            console.log("[dsh-vscode-bridge] bound workspace:", root);
-          } else {
-            reason = "workspace id empty";
+        while (!opening) {
+          if (binding.registration && !workspaceId) {
+            workspaceId = await binding.registration;
+            if (typeof workspaceId !== "string" || !workspaceId) {
+              delete binding.registration;
+              reason = "workspace id empty";
+              return;
+            }
           }
-        } else {
-          reason = "workspace services unavailable";
+          if (request !== workspaceBootstrap) return;
+          // 等待期间服务可独立热替换。每次唤醒后重读并同步检查，不比较代理身份。
+          deadline ??= Date.now() + WORKSPACE_BOOTSTRAP_TIMEOUT_MS;
+          await waitForStartup(() => {
+            if (request !== workspaceBootstrap) return true;
+            const services = resolveWorkspaceServices();
+            return !services || bindingListsReady(services, workspaceId);
+          }, deadline);
+          if (request !== workspaceBootstrap) return;
+          const services = resolveWorkspaceServices();
+          if (!services) {
+            request.started = false; // 保留注册结果，等下一次 inject 或 hello，不回执。
+            return;
+          }
+          if (!bindingListsReady(services, workspaceId)) {
+            if (Date.now() < deadline) continue;
+            reason = "workspace lists not ready";
+            return;
+          }
+          if (workspaceId) {
+            opening = binding.opening = openWorkspaceSession(services.uiWorkspace, workspaceId);
+          } else {
+            if (typeof services.workspaces.create !== "function" || typeof services.uiWorkspace.openWorkspace !== "function") {
+              reason = "workspace services unavailable";
+              return;
+            }
+            binding.registration = Promise.resolve(services.workspaces.create({ path: root }))
+              .then(view => view?.workspaceId);
+            deadline = undefined; // 注册耗时不占用新列表的等待时间。
+          }
         }
+        ok = await opening;
+        if (!ok) reason = "workspace navigation canceled";
+        if (request !== workspaceBootstrap) return;
+        // 取消也终止此请求，重复 hello 不得抢回用户刚选择的会话。
+        binding.done = true;
+        delete binding.registration;
+        delete binding.opening;
       } catch (err) {
+        if (opening) {
+          if (binding.opening === opening) delete binding.opening;
+        } else if (!workspaceId) delete binding.registration;
         reason = String(err);
-        console.warn("[dsh-vscode-bridge] bind workspace failed", err);
+      } finally {
+        if (request === workspaceBootstrap && request.started) finishWorkspaceBootstrap(request, ok, reason);
+      }
+    }
+
+    function finishWorkspaceBootstrap(request, ok, reason) {
+      // 任意回执都结算当前请求。只有新的绑定握手可以复用已完成的步骤重试。
+      workspaceBootstrap = null;
+      if (ok) {
+        console.log("[dsh-vscode-bridge] bound workspace:", request.root);
+      } else {
+        console.warn("[dsh-vscode-bridge] bind workspace failed", reason);
       }
       // 无论成败都回执（带失败原因）：扩展据此停止重渲染时重发请求，并把原因写进 DSH 日志
       try {
@@ -1533,10 +1755,12 @@ window.__ModuleLoader__.load({
       if (pendingRestoreSessionId === null || restoreInFlight) return;
       const services = resolveWorkspaceServices();
       if (services === null) return; // 服务未就绪：等 ctx.inject 回调再次调用
+      workspaceServices = services;
       const target = pendingRestoreSessionId;
       pendingRestoreSessionId = null;
       restoreInFlight = true;
       void restoreSession(services, target).finally(() => {
+        if (services !== workspaceServices) return;
         restoreInFlight = false;
         // 恢复尝试结束（无论成败）后再上报当前会话，避免启动默认会话把目标覆盖
         reportActiveSession();
@@ -1545,13 +1769,11 @@ window.__ModuleLoader__.load({
 
     async function restoreSession(services, target) {
       try {
-        await waitForWorkspaceLists(services, WORKSPACE_BOOTSTRAP_TIMEOUT_MS);
+        await waitForWorkspaceLists(services);
+        if (services !== workspaceServices) return;
         // 等 DSH 自己的启动恢复（restoreSelection）先选出一个会话，否则它随后可能把我们切回的会话顶掉
-        const deadline = Date.now() + WORKSPACE_BOOTSTRAP_TIMEOUT_MS;
-        while (Date.now() < deadline) {
-          if (resolveCurrentSessionId(dshCtx, "")) break;
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
+        await waitForStartup(() => resolveCurrentSessionId(dshCtx, ""));
+        if (services !== workspaceServices) return;
         if (resolveCurrentSessionId(dshCtx, "") === target) {
           console.log("[dsh-vscode-bridge] restored session already active:", target);
           return;
@@ -1569,7 +1791,7 @@ window.__ModuleLoader__.load({
           return;
         }
         const uiWorkspace = services.uiWorkspace;
-        if (!uiWorkspace || typeof uiWorkspace.openSession !== "function") return;
+        if (services !== workspaceServices || !uiWorkspace || typeof uiWorkspace.openSession !== "function") return;
         uiWorkspace.openSession(target);
         console.log("[dsh-vscode-bridge] restored session:", target);
       } catch (err) {
@@ -1578,7 +1800,7 @@ window.__ModuleLoader__.load({
     }
 
     // —— 把「当前显示的会话」变化上报给扩展（扩展持久化，供下次 Reload 恢复） ——
-    let activeSessionPollStarted = false;
+    let activeSessionTimer;
     let lastReportedActiveSession = "";
     function reportActiveSession() {
       try {
@@ -1595,7 +1817,7 @@ window.__ModuleLoader__.load({
       }
     }
     function scheduleNextActiveSessionPoll() {
-      const timer = setTimeout(() => {
+      const timer = activeSessionTimer = setTimeout(() => {
         reportActiveSession();
         scheduleNextActiveSessionPoll();
       }, 800);
@@ -1603,21 +1825,14 @@ window.__ModuleLoader__.load({
       if (timer && typeof timer.unref === "function") timer.unref();
     }
     function startActiveSessionPoll() {
-      if (activeSessionPollStarted) return;
-      activeSessionPollStarted = true;
+      if (activeSessionTimer !== undefined) return;
+      cleanups.add(() => {
+        clearTimeout(activeSessionTimer);
+        activeSessionTimer = undefined;
+      });
       reportActiveSession();
       scheduleNextActiveSessionPoll();
     }
-
-    // —— 入口：立即可绑定的拦截先挂载；图片捕获在握手后才绑定 ——
-    bindLinkInterception();
-    bindImageCapture(); // 附件图片捕获常驻挂载（未握手/关闭时经 imageFallbackEnabled 过滤，零干扰）
-    bindUndoTracking(); // 撤销/重做历史跟踪常驻挂载（未握手时零干扰）
-    interceptPromptFetch(); // fetch 拦截常驻挂载（内部用开关过滤，未握手/关闭时零干扰）
-    bindPageCleanup();
-    window.addEventListener("message", onParentMessage);
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("contextmenu", onContextMenu, true);
     // 通知父页面用户正在操作当前 DSH 页面：侧边栏与编辑区多面板并存时，
     // 扩展据此把右键「添加到对话」写入最近使用的一页（修复侧边栏操作误开新页面）。
     let lastPanelFocusPost = 0;
@@ -1631,8 +1846,6 @@ window.__ModuleLoader__.load({
         // 父页面不可达（独立浏览器打开）时忽略
       }
     };
-    window.addEventListener("focus", notifyPanelFocus);
-    document.addEventListener("pointerdown", notifyPanelFocus, true);
     // —— 键盘焦点环：把「DSH iframe 是否持有键盘焦点」上报给外层 webview（纯视觉，不影响按键）——
     // window focus/blur 只在焦点进入/离开本 iframe 文档时触发（iframe 内输入框之间切换不触发）。
     const notifyIframeFocus = (focused) => {
@@ -1650,30 +1863,80 @@ window.__ModuleLoader__.load({
         return false;
       }
     };
-    window.addEventListener("focus", () => notifyIframeFocus(true));
-    window.addEventListener("blur", () => notifyIframeFocus(false));
-    window.addEventListener("pagehide", () => notifyIframeFocus(false));
-    document.addEventListener("visibilitychange", () => {
-      let hidden = false;
-      try {
-        hidden = document.hidden === true || document.visibilityState === "hidden";
-      } catch {
-        hidden = false;
+    function bindBridge() {
+      installClipboardBridge();
+      bindLinkInterception();
+      bindImageCapture();
+      bindUndoTracking();
+      interceptPromptFetch();
+      bindPageCleanup();
+      listen(window, "message", onParentMessage);
+      listen(window, "keydown", onKeyDown, true);
+      listen(window, "contextmenu", onContextMenu);
+      listen(window, "focus", notifyPanelFocus);
+      listen(document, "pointerdown", notifyPanelFocus, true);
+      listen(window, "focus", () => notifyIframeFocus(true));
+      listen(window, "blur", () => notifyIframeFocus(false));
+      listen(window, "pagehide", () => notifyIframeFocus(false));
+      listen(document, "visibilitychange", () => {
+        let hidden = false;
+        try {
+          hidden = document.hidden === true || document.visibilityState === "hidden";
+        } catch {
+          hidden = false;
+        }
+        // 面板隐藏（切标签页/隐藏侧栏）时上报失焦；重新可见时按文档真实焦点补报
+        notifyIframeFocus(hidden ? false : currentIframeHasFocus());
+      });
+      // 点击菜单外任意处／滚动／窗口失焦时收起自定义菜单
+      listen(document, "pointerdown", (e) => {
+        if (menuEl && !menuEl.contains(e.target)) hideMenu();
+      }, true);
+      listen(window, "blur", hideMenu);
+      listen(window, "scroll", hideMenu, true);
+    }
+
+    function unbindBridge() {
+      resetOpener();
+      bridgeToken = generation = "";
+      imageFallbackEnabled = false;
+      dshCtx = workspaceServices = workspaceBootstrap = null;
+      if (pendingRestoreSessionId !== null || restoreInFlight) {
+        pendingRestoreSessionId = null;
+        restoreInFlight = restoreSessionRequested = false;
       }
-      // 面板隐藏（切标签页/隐藏侧栏）时上报失焦；重新可见时按文档真实焦点补报
-      notifyIframeFocus(hidden ? false : currentIframeHasFocus());
-    });
-    // 点击菜单外任意处／滚动／窗口失焦时收起自定义菜单
-    document.addEventListener("pointerdown", (e) => {
-      if (menuEl && !menuEl.contains(e.target)) hideMenu();
-    }, true);
-    window.addEventListener("blur", hideMenu);
-    window.addEventListener("scroll", hideMenu, true);
+      for (const cleanup of cleanups) {
+        try { cleanup(); } catch (error) { console.warn("[dsh-vscode-bridge] cleanup", error); }
+      }
+      cleanups.clear();
+      flushAllBatches("插件卸载");
+      imageCache.clear();
+    }
+
+    // 首次仍在 factory 阶段接收 hello，热重载后由 apply 恢复。
+    bindBridge();
     // cordis 插件约定：apply 挂载点。DSH 在挂载本插件时把客户端根上下文传进来：
     // 保存下来供文件转发取会话 cwd（issue #32）；工作区绑定（v0.5.1）需要的
     // workspaces/uiWorkspace 服务用 inject 等就绪，老版本 DSH 缺服务时自动降级。
     exports.apply = (ctx) => {
+      if (dshCtx === ctx && ctx) return;
+      if (!cleanups.size) bindBridge();
       dshCtx = ctx ?? null;
+      if (typeof ctx?.effect === "function") {
+        try {
+          ctx.effect(() => {
+            const dispose = typeof ctx.reflect?.provide === "function" ? provideOpener(ctx) : undefined;
+            return () => {
+              unbindBridge();
+              return dispose?.();
+            };
+          });
+        } catch (err) {
+          unbindBridge();
+          throw err;
+        }
+        if (!bridgeToken && parent !== window) parent.postMessage({ kind: "bridgeReady" }, "*");
+      }
       if (dshCtx && typeof dshCtx.inject === "function") {
         try {
           dshCtx.inject(["workspaces", "uiWorkspace"], () => {

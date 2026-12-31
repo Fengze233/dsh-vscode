@@ -1,6 +1,7 @@
 // test/html.test.ts — 面板占位页模板的单元测试
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { initI18n, t } from '../src/i18n';
 import { loadingPage, errorPage, disconnectedPage, stoppedPage, readyPage, remoteDisabledPage, authRequiredPage, type PageCtx } from '../src/panel/html';
 
@@ -73,6 +74,107 @@ test('readyPage 启用桥接时注入握手脚本', () => {
   assert.ok(html.includes('tok123'));
 });
 
+function panelHandshake(bootstrapWorkspace = false) {
+  const origin = 'http://127.0.0.1:3080';
+  const html = readyPage(origin, ctx(), { token: 'tok', enabled: true, workspaceRoot: '/proj', bootstrapWorkspace });
+  const start = html.indexOf('// dsh-bridge-handshake');
+  const down: any[] = [];
+  const up: any[] = [];
+  let receive!: (e: unknown) => void;
+  const frame = { contentWindow: { postMessage: (m: unknown) => down.push(m) }, onload: () => {} };
+  const window = { location: { origin: 'vscode-webview://current', protocol: 'vscode-webview:' },
+    addEventListener: (_: string, listener: typeof receive) => { receive = listener; } };
+  runInNewContext(html.slice(start, html.indexOf('</script>', start)), {
+    URL, window, vscode: { postMessage: (m: unknown) => up.push(m) },
+    document: { getElementById: () => frame, querySelector: () => null },
+    setInterval: () => 1, clearInterval: () => {},
+  });
+  const send = (data: unknown, source: unknown = frame.contentWindow, from = origin) =>
+    receive({ data, source, origin: from });
+  return { down, up, frame, send, window };
+}
+
+test('工作区绑定回执后重握手和 iframe 重载都不再请求绑定', () => {
+  for (const ok of [true, false]) {
+    const { down, up, frame, send } = panelHandshake(true);
+    const ack = { kind: 'workspaceBootstrapAck', ok };
+    assert.equal(down[0].bootstrapWorkspace, true);
+    send(ack, frame.contentWindow, 'https://wrong.example');
+    send({ kind: 'bridgeReady' });
+    assert.equal(down[1].bootstrapWorkspace, true);
+    send(ack);
+    send(ack);
+    send({ kind: 'bridgeReady' });
+    frame.onload();
+    assert.equal(down[2].bootstrapWorkspace, false);
+    assert.equal(down[3].bootstrapWorkspace, false);
+    assert.equal(up.filter(m => m.type === 'bridgeWorkspaceBootstrapAck').length, 1);
+  }
+});
+
+test('对话图片只转发当前代次的请求，旧桥接握手后仍可打开图片', () => {
+  const { down, up, frame, send } = panelHandshake();
+  const generation = down[0].generation;
+  const image = { kind: 'openImage', dataUrl: 'data:image/png;base64,AA==' };
+  send(image);
+  send({ kind: 'bridgeAck', ok: true, generation });
+  send(image);
+  send({ ...image, generation });
+  frame.onload();
+  send({ kind: 'bridgeAck', ok: true });
+  send({ ...image, generation });
+  send(image);
+  assert.deepEqual(up.map(m => m.type), [
+    'bridgeAck', 'bridgeOpenImage', 'bridgeReset', 'bridgeAck', 'bridgeOpenImage',
+  ]);
+});
+
+test('面板仅转发当代握手后的精确请求，过滤错误来源和过期回执', () => {
+  const { down, up, frame, send, window } = panelHandshake();
+  const { generation, exactOpenFile } = down[0];
+  assert.equal(exactOpenFile, 1);
+  const open = { kind: 'openFile', version: 2, requestId: 'r', generation,
+    request: { path: 'x', line: 2, endLine: 4, kind: 'file' } };
+  send(open);
+  const ack = { kind: 'bridgeAck', ok: true, generation };
+  send(ack, {});
+  send(ack, frame.contentWindow, 'https://bad.example');
+  send(ack, frame.contentWindow, 'vscode-webview://different');
+  send(ack, frame.contentWindow, 'https://localhost:3080');
+  send(ack, frame.contentWindow, 'http://localhost:3081');
+  assert.equal(up.length, 0);
+  send(ack, frame.contentWindow, 'vscode-webview://current');
+  send(open, frame.contentWindow, 'http://localhost:3080');
+  assert.equal(up[1].type, 'bridgeOpenFile');
+  assert.equal(up[1].endLine, 4);
+  const reply = { type: 'bridgeOpenFileAck', generation, requestId: 'r', ok: true };
+  send(reply);
+  assert.equal(down.length, 1);
+  send(reply, window);
+  assert.equal(down[1].kind, 'openFileAck');
+  frame.onload();
+  assert.notEqual(down[2].generation, generation);
+  assert.equal(up[2].type, 'bridgeReset');
+  send(ack);
+  send(open);
+  send(reply, window);
+  assert.equal(down.length, 3);
+  assert.equal(up.length, 3);
+  send({ kind: 'bridgeAck', ok: true });
+  send(open);
+  send({ kind: 'openFile', path: 'legacy.ts' });
+  assert.equal(up.length, 5);
+  assert.equal(up[4].path, 'legacy.ts');
+  send({ kind: 'bridgeReady' }, frame.contentWindow, 'vscode-webview://different');
+  assert.equal(down.length, 3);
+  send({ kind: 'bridgeReady' });
+  assert.equal(down[3].kind, 'bridgeHello');
+  assert.notEqual(down[3].generation, down[2].generation);
+  send({ ...ack, generation: down[3].generation });
+  send({ ...open, generation: down[3].generation });
+  assert.equal(up.at(-1).type, 'bridgeOpenFile');
+});
+
 test('readyPage 握手脚本包含上行 bridgeHello 发送', () => {
   const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
   // 脚本执行即向 iframe 发送 bridgeHello 握手消息（携带 token）
@@ -113,7 +215,7 @@ test('readyPage 握手脚本：上行来源校验兼容 SW 重写与 loopback �
   const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
   assert.ok(html.includes("e.source !== iframeEl.contentWindow || !isAllowedBridgeOrigin(e.origin)"),
     '上行必须同时校验 source 与来源 origin');
-  assert.ok(html.includes("o.startsWith('vscode-webview://')"), '应放行 webview SW 重写后的载体 origin');
+  assert.ok(html.includes("o === window.location.origin"), '仅放行当前面板载体 origin');
   assert.ok(html.includes('isAllowedBridgeOrigin'), '应存在来源判定函数');
   // 不再以「与 iframe.src 推导 origin 严格相等」作为唯一放行条件
   assert.ok(!html.includes('e.origin !== ALLOWED_ORIGIN || e.source'), '旧的严格相等校验应被替换');
@@ -346,7 +448,8 @@ test('readyPage 为 DSH iframe 焦点环提供浮层、主题色描边与 iframe
   assert.ok(html.includes('border-radius: var(--vscode-cornerRadius-large, 8px)'), '焦点环应跟随 VS Code 面板圆角');
   assert.ok(html.includes("kind === 'iframeFocus'"), '应接收 iframe 的焦点状态上报');
   assert.ok(html.includes('setFrameFocus(d.focused)'), '应按上报切换焦点环');
-  assert.ok(html.includes("iframeEl.onload = () => setFrameFocus(false)"), 'iframe 重载后应复位焦点环');
+  assert.match(html, /function resetHandshake\(\) \{\s*setFrameFocus\(false\)/, 'iframe 重载后应复位焦点环');
+  assert.ok(html.includes('iframeEl.onload = resetHandshake'));
 });
 
 test('readyPage 把 iframe 的对话图片消息转发给扩展宿主（openImage / imageOpenFailed）', () => {

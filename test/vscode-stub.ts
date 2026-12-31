@@ -7,7 +7,11 @@ import type { ConfigurationChangeEvent, WebviewViewProvider } from 'vscode';
 
 export const ViewColumn = { Beside: -2 };
 export const FileType = { File: 1, Directory: 2 };
+export class Selection {
+  constructor(public startLine: number, public startColumn: number, public endLine: number, public endColumn: number) {}
+}
 export const workspace = {
+  openTextDocument: async () => undefined,
   isTrusted: true,
   getConfiguration: () => ({
     get: () => undefined,

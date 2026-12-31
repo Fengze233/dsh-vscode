@@ -39,6 +39,17 @@ function writeLaunchUrlFile(port, url) {
 }
 
 const plugin = function dshVscodeBridge(ctx) {
+  // 通过 DSH 已鉴权的 Connection 只读查询当前工作区登记表。
+  ctx.inject(['connection', 'workspaceRegistry'], (scope) => {
+    scope.effect(() => scope.connection.fetch.register({
+      path: '/api/vscode.workspaces',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async () => Response.json({
+        roots: scope.workspaceRegistry.list().map(workspace => workspace.path),
+      }, { headers: { 'cache-control': 'no-store' } }),
+    }));
+  });
   ctx.inject(['webServer'], (webCtx) => {
     // 本监听器可能早于 auth-token 注册（实测 entries 到这里还是空的）。
     // 事件派发是同步的，推迟到微任务再读，等所有监听器都追加完 `dsh web` 地址。
