@@ -1,6 +1,8 @@
 // test/panel/provider.test.ts — 面板 provider 的重渲染入口与消息路由
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { realpath } from 'node:fs/promises';
+import { join, sep } from 'node:path';
 import { DshPanelProvider, selectChatTarget } from '../../src/panel/provider';
 import { initI18n, t } from '../../src/i18n';
 import * as vscodeStub from '../vscode-stub';
@@ -281,6 +283,106 @@ test('旧侧栏延迟销毁和回执不影响已绑定的新侧栏或编辑区�
   }
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function openRequestFixture(t: TestContext, root = process.cwd(), proxy?: string) {
+  useWorkspace(t, 'file', root);
+  const warnings: string[] = [];
+  t.mock.method(vscodeStub.window, 'showWarningMessage', async (m: string) => { warnings.push(m); });
+  const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined, undefined,
+    undefined, undefined, undefined, undefined, proxy ? {
+      frameBaseOverride: () => proxy, authState: () => 'ok', hasAuthenticatedSession: () => true,
+    } : {});
+  const bind = () => {
+    const view = fakeView();
+    provider.resolveWebviewView(view as never);
+    const generation = Reflect.get(provider, 'bridgeToken') + ':0';
+    view.fire({ type: 'bridgeAck', generation, ok: true });
+    return { view, generation };
+  };
+  return { root, warnings, bind };
+}
+
+for (const state of ['dispose', 'replace', 'current']) {
+  test(`V2 目录等待系统打开返回 false，仅当前视图可回退和回执（${state}）`, async t => {
+    const root = await realpath('src');
+    const target = await realpath('test');
+    const proxy = 'http://127.0.0.1:4999';
+    const { warnings, bind } = openRequestFixture(t, root, proxy);
+    const calls: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: URL) => {
+      calls.push('fetch ' + url.href);
+      return Response.json({ roots: [target] });
+    });
+    const folder = Reflect.get(vscodeStub.workspace, 'workspaceFolders')[0];
+    Reflect.set(vscodeStub.workspace, 'getWorkspaceFolder', ({ fsPath }: { fsPath: string }) => {
+      calls.push('folder ' + fsPath);
+      return fsPath === root || fsPath.startsWith(root + sep) ? folder : undefined;
+    });
+    t.after(() => { Reflect.deleteProperty(vscodeStub.workspace, 'getWorkspaceFolder'); });
+    const { view, generation } = bind();
+    const started = deferred<void>();
+    const opened = deferred<boolean>();
+    t.mock.method(vscodeStub.env, 'openExternal', ({ fsPath }: { fsPath: string }) => {
+      calls.push('external ' + fsPath);
+      started.resolve();
+      return opened.promise;
+    });
+    const commands: string[] = [];
+    t.mock.method(vscodeStub.commands, 'executeCommand', async (name: string) => { commands.push(name); });
+    view.fire({ type: 'bridgeOpenFile', version: 2, generation, requestId: 'dir', kind: 'file', path: target });
+    await started.promise;
+    assert.deepEqual(calls, ['fetch ' + proxy + '/api/vscode.workspaces', 'folder ' + target, 'external ' + target]);
+    if (state === 'dispose') view.dispose();
+    const next = state === 'replace' ? bind() : undefined;
+    opened.resolve(false);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(commands, state === 'current' ? ['revealInExplorer'] : []);
+    assert.deepEqual(view.posted, state === 'current' ? [
+      { type: 'bridgeOpenFileAck', generation, requestId: 'dir', ok: true, error: undefined },
+    ] : []);
+    if (next) assert.deepEqual(next.view.posted, []);
+  });
+}
+
+for (const state of ['replace', 'current']) {
+  test(`V2 文档等待期间换宿主后静默，当前请求失败仍提示并回执（${state}）`, async t => {
+    const { root, warnings, bind } = openRequestFixture(t);
+    const { view, generation } = bind();
+    const started = deferred<void>();
+    const finish = deferred<void>();
+    t.mock.method(vscodeStub.workspace, 'openTextDocument', async () => {
+      started.resolve();
+      await finish.promise;
+      if (state === 'current') throw new Error('read failed');
+      return { lineCount: 1, lineAt: () => ({ text: 'x' }) };
+    });
+    const show = t.mock.method(vscodeStub.window, 'showTextDocument');
+    view.fire({ type: 'bridgeOpenFile', version: 2, generation, requestId: 'doc', kind: 'file',
+      path: join(root, 'src', 'panel', 'provider.ts'), line: 1 });
+    await started.promise;
+    const next = state === 'replace' ? bind() : undefined;
+    finish.resolve();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(show.mock.callCount(), 0);
+    if (next) {
+      assert.deepEqual(warnings, []);
+      assert.deepEqual(view.posted, []);
+      assert.deepEqual(next.view.posted, []);
+    } else {
+      assert.equal(warnings.length, 1);
+      assert.deepEqual(view.posted, [
+        { type: 'bridgeOpenFileAck', generation, requestId: 'doc', ok: false, error: warnings[0] },
+      ]);
+    }
+  });
+}
+
 test('跨根仅向本机认证代理查询登记目录且禁止重定向', async t => {
   const provider = new DshPanelProvider(fakeManager() as never, undefined, undefined, undefined,
     undefined, undefined, undefined, undefined, { frameBaseOverride: () => 'http://127.0.0.1:4999',
@@ -422,8 +524,8 @@ test('insertMentions 下发插入请求，页面回执后返回 true', async () 
   });
 });
 
-function useWorkspace(t: TestContext, scheme = 'file') {
-  Reflect.set(vscodeStub.workspace, 'workspaceFolders', [{ uri: { scheme, fsPath: '/proj' } }]);
+function useWorkspace(t: TestContext, scheme = 'file', fsPath = '/proj') {
+  Reflect.set(vscodeStub.workspace, 'workspaceFolders', [{ uri: { scheme, fsPath } }]);
   t.after(() => { Reflect.deleteProperty(vscodeStub.workspace, 'workspaceFolders'); });
 }
 

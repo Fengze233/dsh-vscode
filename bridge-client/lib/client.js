@@ -1535,41 +1535,58 @@ window.__ModuleLoader__.load({
     // 依赖 DSH 客户端服务 workspaces（注册/查询）与 uiWorkspace（切换并打开空白会话）；
     // 老版本 DSH 没有这两个服务时静默降级，不影响文件/剪贴板等既有桥接能力。
     let workspaceBootstrap = null; // 当前握手的请求，卸载或切换目标后旧请求失效
-    const workspaceBindings = new Map(); // 跨挂载复用注册和打开的 Promise，成功后仅保留完成标记
-    // 每次挂载都重新封装服务。即使重用同一个 ctx，旧任务也能按对象身份识别卸载。
+    // 仅用作会话恢复的挂载标记。工作区绑定的两个阶段分别读取当前服务。
     let workspaceServices = null;
     const WORKSPACE_BOOTSTRAP_TIMEOUT_MS = 4000; // 等 DSH 列表就绪的上限
+
+    // rc.4 替换插件会重新执行 factory。只在同一文档内交接最近一项操作，
+    // 匹配键留在闭包中，交接对象只含工作区 ID 和导航结果的 Promise 或完成标记。
+    function pageWorkspaceBinding(key) {
+      const slot = Symbol.for("dsh-vscode-bridge.workspaceBinding.v1");
+      if (!Object.hasOwn(document, slot)) {
+        let currentKey;
+        let binding;
+        Object.defineProperty(document, slot, {
+          value(nextKey) {
+            if (currentKey !== nextKey) {
+              currentKey = nextKey;
+              binding = {};
+            }
+            return binding;
+          },
+        });
+      }
+      return document[slot](key);
+    }
 
     /** 仅保留最近一次握手的绑定请求，服务尚未就绪时仍可稍后执行。 */
     function noteWorkspaceBootstrap(data) {
       const root = workspaceBootstrapRoot(data);
-      const key = JSON.stringify([bridgeToken, root]);
-      if (workspaceBootstrap?.key !== key) {
-        workspaceBootstrap = root === null ? null : { key, root };
+      if (root === null) {
+        workspaceBootstrap = null;
+        return;
       }
+      const binding = pageWorkspaceBinding(JSON.stringify([bridgeToken, root]));
+      if (workspaceBootstrap?.binding !== binding) workspaceBootstrap = { root, binding };
       maybeBootstrapWorkspace();
     }
 
     /** 服务与请求都就绪时执行一次绑定 */
     function maybeBootstrapWorkspace() {
       const request = workspaceBootstrap;
-      if (!request || request.started || workspaceBindings.get(request.key) === null) return;
-      const services = resolveWorkspaceServices();
-      if (services === null) return; // 服务未就绪：等 ctx.inject 回调再次调用
+      if (!dshCtx || !request || request.started || request.binding.done) return;
       request.started = true;
-      void bindWorkspace(request, services);
+      void bindWorkspace(request);
     }
 
     /** 取工作区相关服务；缺失（老版本 DSH）时返回 null → 自动降级为无操作 */
     function resolveWorkspaceServices() {
-      if (workspaceServices !== null) return workspaceServices;
       if (!dshCtx || typeof dshCtx.get !== "function") return null;
       try {
         const workspaces = dshCtx.get("workspaces");
         const uiWorkspace = dshCtx.get("uiWorkspace");
         if (!workspaces || !uiWorkspace) return null;
-        workspaceServices = { workspaces, uiWorkspace, sessions: dshCtx.get("sessions") };
-        return workspaceServices;
+        return { workspaces, uiWorkspace, sessions: dshCtx.get("sessions") };
       } catch (err) {
         console.warn("[dsh-vscode-bridge] workspace services unavailable", err);
         return null;
@@ -1587,10 +1604,9 @@ window.__ModuleLoader__.load({
     }
 
     /** 就绪、超时或卸载都结束等待。调用方在 await 后核对挂载周期。 */
-    function waitForStartup(ready) {
-      if (ready()) return Promise.resolve();
+    function waitForStartup(ready, deadline = Date.now() + WORKSPACE_BOOTSTRAP_TIMEOUT_MS) {
+      if (ready() || Date.now() >= deadline) return Promise.resolve();
       return new Promise((resolve) => {
-        const deadline = Date.now() + WORKSPACE_BOOTSTRAP_TIMEOUT_MS;
         const finish = () => {
           clearInterval(timer);
           cleanups.delete(finish);
@@ -1611,53 +1627,101 @@ window.__ModuleLoader__.load({
       ));
     }
 
+    function bindingListsReady(services, workspaceId) {
+      try {
+        const workspaces = services.workspaces.list?.getSnapshot?.();
+        const sessions = services.sessions?.list?.getSnapshot?.();
+        if (!workspaceListsReady(workspaces?.phase, sessions?.phase)) return false;
+        // rc.4 的 connectBlank 按 ID 在当前快照中查找，ready 不保证已收到注册结果。
+        return !workspaceId || !Array.isArray(workspaces?.items)
+          || workspaces.items.some(item => item.workspaceId === workspaceId);
+      } catch {
+        return false;
+      }
+    }
+
+    async function openWorkspaceSession(uiWorkspace, workspaceId) {
+      // rc.4 被新导航取代或服务卸载时正常返回，但不会调用 beforeOpen。
+      // 兼容只提供 openWorkspace 的旧服务，不依赖代理或包装函数的形参数量。
+      const legacy = typeof uiWorkspace.connectWorkspace !== "function"
+        && typeof uiWorkspace.selection?.getSnapshot !== "function";
+      let opened = false;
+      await uiWorkspace.openWorkspace(workspaceId, () => { opened = true; });
+      return opened || legacy;
+    }
+
     /** 注册（幂等）VS Code 工作区并打开它的空白会话；失败只记日志，绝不打扰用户 */
-    async function bindWorkspace(request, services) {
-      const { key, root } = request;
-      const binding = workspaceBindings.get(key) ?? {};
-      let registered = !!binding.opening;
+    async function bindWorkspace(request) {
+      const { root, binding } = request;
+      let opening = binding.opening;
+      let workspaceId;
+      let deadline;
       let ok = false;
       let reason = "";
       try {
-        const { workspaces, uiWorkspace } = services;
-        if (!binding.registration) {
-          if (typeof workspaces.create !== "function" || typeof uiWorkspace.openWorkspace !== "function") {
-            reason = "workspace services unavailable";
-            return;
-          }
-          await waitForWorkspaceLists(services);
-          if (request !== workspaceBootstrap) return;
-          binding.registration = Promise.resolve(workspaces.create({ path: root }));
-          workspaceBindings.set(key, binding);
-        }
-        if (!binding.opening) {
-          const view = await binding.registration;
-          if (typeof view?.workspaceId !== "string" || !view.workspaceId) {
-            if (workspaceBindings.get(key) === binding) workspaceBindings.delete(key);
-            reason = "workspace id empty";
-            return;
+        while (!opening) {
+          if (binding.registration && !workspaceId) {
+            workspaceId = await binding.registration;
+            if (typeof workspaceId !== "string" || !workspaceId) {
+              delete binding.registration;
+              reason = "workspace id empty";
+              return;
+            }
           }
           if (request !== workspaceBootstrap) return;
-          registered = true;
-          binding.opening = Promise.resolve(uiWorkspace.openWorkspace(view.workspaceId));
+          // 等待期间服务可独立热替换。每次唤醒后重读并同步检查，不比较代理身份。
+          deadline ??= Date.now() + WORKSPACE_BOOTSTRAP_TIMEOUT_MS;
+          await waitForStartup(() => {
+            if (request !== workspaceBootstrap) return true;
+            const services = resolveWorkspaceServices();
+            return !services || bindingListsReady(services, workspaceId);
+          }, deadline);
+          if (request !== workspaceBootstrap) return;
+          const services = resolveWorkspaceServices();
+          if (!services) {
+            request.started = false; // 保留注册结果，等下一次 inject 或 hello，不回执。
+            return;
+          }
+          if (!bindingListsReady(services, workspaceId)) {
+            if (Date.now() < deadline) continue;
+            reason = "workspace lists not ready";
+            return;
+          }
+          if (workspaceId) {
+            opening = binding.opening = openWorkspaceSession(services.uiWorkspace, workspaceId);
+          } else {
+            if (typeof services.workspaces.create !== "function" || typeof services.uiWorkspace.openWorkspace !== "function") {
+              reason = "workspace services unavailable";
+              return;
+            }
+            binding.registration = Promise.resolve(services.workspaces.create({ path: root }))
+              .then(view => view?.workspaceId);
+            deadline = undefined; // 注册耗时不占用新列表的等待时间。
+          }
         }
-        await binding.opening;
-        ok = true;
+        ok = await opening;
+        if (!ok) reason = "workspace navigation canceled";
+        if (request !== workspaceBootstrap) return;
+        // 取消也终止此请求，重复 hello 不得抢回用户刚选择的会话。
+        binding.done = true;
+        delete binding.registration;
+        delete binding.opening;
       } catch (err) {
-        if (registered) delete binding.opening;
-        else if (workspaceBindings.get(key) === binding) workspaceBindings.delete(key);
+        if (opening) {
+          if (binding.opening === opening) delete binding.opening;
+        } else if (!workspaceId) delete binding.registration;
         reason = String(err);
       } finally {
-        if (request === workspaceBootstrap) finishWorkspaceBootstrap(request, ok, reason);
+        if (request === workspaceBootstrap && request.started) finishWorkspaceBootstrap(request, ok, reason);
       }
     }
 
     function finishWorkspaceBootstrap(request, ok, reason) {
+      // 任意回执都结算当前请求。只有新的绑定握手可以复用已完成的步骤重试。
+      workspaceBootstrap = null;
       if (ok) {
-        workspaceBindings.set(request.key, null);
         console.log("[dsh-vscode-bridge] bound workspace:", request.root);
       } else {
-        request.started = false;
         console.warn("[dsh-vscode-bridge] bind workspace failed", reason);
       }
       // 无论成败都回执（带失败原因）：扩展据此停止重渲染时重发请求，并把原因写进 DSH 日志
@@ -1691,6 +1755,7 @@ window.__ModuleLoader__.load({
       if (pendingRestoreSessionId === null || restoreInFlight) return;
       const services = resolveWorkspaceServices();
       if (services === null) return; // 服务未就绪：等 ctx.inject 回调再次调用
+      workspaceServices = services;
       const target = pendingRestoreSessionId;
       pendingRestoreSessionId = null;
       restoreInFlight = true;

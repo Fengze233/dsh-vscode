@@ -43,6 +43,7 @@ function loadBridge(opts: {
   fetch: (input: unknown, init: any) => Promise<Response>
   openTimeout?: (expire: () => void) => void
   intervals?: {
+    now?: () => number
     setInterval: (cb: () => void, ms: number) => number
     clearInterval: (id: number) => void
   }
@@ -173,6 +174,7 @@ function loadBridge(opts: {
     clearTimeout,
     setInterval: opts.intervals?.setInterval ?? setInterval,
     clearInterval: opts.intervals?.clearInterval ?? clearInterval,
+    ...(opts.intervals?.now ? { Date: { now: opts.intervals.now } } : {}),
     // —— 撤销/重做测试用 DOM 桩 ——
     Event,
     HTMLTextAreaElement: {
@@ -328,6 +330,236 @@ test('注册和打开工作区期间分别重挂，只由当前挂载接续操�
   assert.equal(acks().length, 1);
 });
 
+test('同页替换工厂接续注册与导航，只有当前挂载回执，取消后不抢回选择', async (t) => {
+  for (const canceled of [false, true]) {
+    let register!: (view: { workspaceId: string }) => void;
+    const registration = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+    let finish!: () => void;
+    const opening = new Promise<void>(resolve => { finish = resolve; });
+    let dispose!: () => void;
+    let selected = 'previous';
+    const calls: string[] = [];
+    const services = new Map<string, unknown>([
+      ['workspaces', { create() { calls.push('create'); return registration; } }],
+      ['uiWorkspace', { openWorkspace() { calls.push('stale'); } }],
+    ]);
+    const b = loadBridge({
+      fetch: async () => jsonResponse({}),
+      ctx: {
+        get: (name: string) => services.get(name),
+        effect(register: () => () => void) { dispose = register(); },
+      },
+    });
+    t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+    const hello = () => b.emitWin('message', {
+      kind: 'bridgeHello', token: 't', workspaceRoot: '/proj', bootstrapWorkspace: true,
+    });
+    const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+    b.apply();
+    hello();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create']);
+    dispose();
+    services.set('uiWorkspace', {
+      selection: { getSnapshot: () => ({ sessionId: selected }) },
+      connectWorkspace() { throw new Error('不得绕开导航直接连接'); },
+      async openWorkspace(...[id, beforeOpen]: [string, (id: string) => void]) {
+        calls.push('open ' + id);
+        await opening;
+        if (canceled) return;
+        beforeOpen('blank');
+        selected = 'blank';
+      },
+    });
+    b.apply();
+    hello();
+    register({ workspaceId: 'one' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create', 'open one']);
+    assert.equal(acks().length, 0);
+    dispose();
+    // 即使接手的是旧版接口，也须使用发起导航的服务所给出的结果。
+    services.set('uiWorkspace', { openWorkspace() { calls.push('duplicate'); } });
+    b.apply();
+    hello();
+    hello();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(acks().length, 0);
+    if (canceled) selected = 'user-choice';
+    finish();
+    if (canceled) {
+      dispose();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(acks().length, 0, '没有当前挂载时不得回执');
+      services.delete('uiWorkspace'); // 已发起的导航即使没有新服务也只接续原结果。
+      b.apply();
+      hello();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(selected, canceled ? 'user-choice' : 'blank');
+    assert.deepEqual(plain(acks()), [canceled
+      ? { kind: 'workspaceBootstrapAck', ok: false, reason: 'workspace navigation canceled' }
+      : { kind: 'workspaceBootstrapAck', ok: true }]);
+    hello();
+    dispose();
+    b.apply();
+    hello();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['create', 'open one']);
+    assert.equal(acks().length, 1);
+  }
+});
+
+test('同页新工厂接手注册后，导航只用当前服务与已包含目标的就绪列表', async (t) => {
+  for (const stage of ['列表替换', '列表超时', '仅替换导航服务', '服务缺失后注入']) {
+    let register!: (view: { workspaceId: string }) => void;
+    const registration = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
+    const calls: string[] = [];
+    const services = new Map<string, object>([
+      ['workspaces', { create() { calls.push('create'); return registration; } }],
+      ['uiWorkspace', { openWorkspace() { calls.push('stale'); } }],
+    ]);
+    let dispose!: () => void;
+    let inject!: () => void;
+    let now = 0;
+    let nextId = 0;
+    const timers = new Map<number, () => void>();
+    const tick = () => { for (const cb of [...timers.values()]) cb(); };
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    const b = loadBridge({
+      fetch: async () => jsonResponse({}),
+      intervals: {
+        now: () => now,
+        setInterval(cb, ms) {
+          assert.equal(ms, 100);
+          timers.set(++nextId, cb);
+          return nextId;
+        },
+        clearInterval(id) { timers.delete(id); },
+      },
+      ctx: {
+        get(name: string) {
+          const service = services.get(name);
+          return service && { ...service }; // Cordis 不保证多次读取返回同一个代理。
+        },
+        inject(_names: string[], ready: () => void) { inject = ready; },
+        effect(register: () => () => void) { dispose = register(); },
+      },
+    });
+    t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+    const hello = () => b.emitWin('message', {
+      kind: 'bridgeHello', token: 't', workspaceRoot: '/proj', bootstrapWorkspace: true,
+    });
+    const mount = () => {
+      b.apply();
+      hello();
+    };
+    const acks = () => b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+    const assertPending = () => {
+      assert.deepEqual(calls, ['create'], stage);
+      assert.equal(acks().length, 0, stage);
+    };
+    mount();
+    await flush();
+    assertPending();
+    dispose();
+    const waitForLists = stage.startsWith('列表');
+    let phase = waitForLists ? 'pending' : 'ready';
+    let items = [{ workspaceId: 'one' }];
+    services.set('workspaces', {
+      list: { getSnapshot: () => ({ phase, items }) },
+      create() { calls.push('duplicate'); return registration; },
+    });
+    mount();
+    await flush();
+    const navigation = { openWorkspace(id: string) { calls.push('open ' + id); } };
+    if (stage === '仅替换导航服务') services.set('uiWorkspace', navigation);
+    if (stage === '服务缺失后注入') services.delete('uiWorkspace');
+    register({ workspaceId: 'one' });
+    await flush();
+    if (waitForLists) {
+      assertPending();
+      assert.equal(timers.size, 1);
+      phase = 'ready';
+      items = [{ workspaceId: 'other' }];
+      tick();
+      await flush();
+      assertPending();
+      // 轮询读到目标后、等待方恢复前，另一个服务又被替换。
+      now = 3900;
+      items = [{ workspaceId: 'one' }];
+      tick();
+      let sessionPhase = 'pending';
+      services.set('sessions', { list: { getSnapshot: () => ({ phase: sessionPhase }) } });
+      services.set('uiWorkspace', navigation);
+      inject();
+      inject();
+      await flush();
+      assertPending();
+      assert.equal(timers.size, 1);
+      if (stage === '列表超时') {
+        now = 4000;
+        tick();
+        await flush();
+        assert.equal(timers.size, 0);
+        assert.deepEqual(calls, ['create']);
+        assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: false, reason: 'workspace lists not ready' }]);
+        sessionPhase = 'ready';
+        inject();
+        inject();
+        await flush();
+        assert.deepEqual(calls, ['create']);
+        assert.equal(acks().length, 1);
+        hello();
+        await flush();
+        assert.deepEqual(calls, ['create', 'open one']);
+        assert.deepEqual(acks().map(m => m.ok), [false, true]);
+        continue;
+      }
+      sessionPhase = 'ready';
+      tick();
+    } else if (stage === '服务缺失后注入') {
+      assertPending();
+      services.set('uiWorkspace', navigation);
+      inject();
+      inject();
+    }
+    await flush();
+    assert.equal(timers.size, 0, stage);
+    assert.deepEqual(calls, ['create', 'open one'], stage);
+    assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: true }], stage);
+  }
+});
+
+test('工作区绑定按页面、token 和根目录隔离，旧版单参数导航仍可完成', async (t) => {
+  for (let page = 0; page < 2; page++) {
+    const calls: string[] = [];
+    let dispose!: () => void;
+    const services = new Map<string, unknown>([
+      ['workspaces', { create({ path }: { path: string }) { calls.push('create ' + path); return { workspaceId: path }; } }],
+      ['uiWorkspace', { openWorkspace(id: string) { calls.push('open ' + id); } }],
+    ]);
+    const b = loadBridge({
+      fetch: async () => jsonResponse({}),
+      ctx: {
+        get: (name: string) => services.get(name),
+        effect(register: () => () => void) { dispose = register(); },
+      },
+    });
+    t.after(() => { dispose(); rmSync(b.outDir, { recursive: true, force: true }); });
+    const targets = page === 0 ? [['t', '/proj']] : [['t', '/proj'], ['next', '/proj'], ['next', '/other']];
+    for (const [token, workspaceRoot] of targets) {
+      if (calls.length) dispose();
+      b.apply();
+      b.emitWin('message', { kind: 'bridgeHello', token, workspaceRoot, bootstrapWorkspace: true });
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.deepEqual(calls, targets.flatMap(([, root]) => ['create ' + root, 'open ' + root]));
+    const acks = b.parentMessages.filter(m => m.kind === 'workspaceBootstrapAck');
+    assert.deepEqual(acks.map(m => m.ok), targets.map(() => true));
+  }
+});
+
 test('工作区注册或打开失败后仅重试失败步骤，过期请求不得打开或回执', async (t) => {
   let register!: (view: { workspaceId: string }) => void;
   const pending = new Promise<{ workspaceId: string }>(resolve => { register = resolve; });
@@ -341,14 +573,16 @@ test('工作区注册或打开失败后仅重试失败步骤，过期请求不�
     } }],
     ['uiWorkspace', { async openWorkspace(id: string) {
       opened.push(id);
-      if (opened.length === 1) throw new Error('open failed');
+      if (opened.length <= 2) throw new Error('open failed');
     } }],
   ]);
   let dispose!: () => void;
+  let inject!: () => void;
   const b = loadBridge({
     fetch: async () => jsonResponse({}),
     ctx: {
       get: (name: string) => services.get(name),
+      inject(_names: string[], ready: () => void) { inject = ready; },
       effect(register: () => () => void) { dispose = register(); },
     },
   });
@@ -366,16 +600,34 @@ test('工作区注册或打开失败后仅重试失败步骤，过期请求不�
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(opened, []);
   assert.deepEqual(plain(acks()), [{ kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: registration failed' }]);
+  inject();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 2);
+  assert.deepEqual(opened, []);
+  assert.equal(acks().length, 1);
   hello('new');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(creates, 3);
   assert.deepEqual(opened, ['new']);
   assert.deepEqual(plain(acks()[1]), { kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: open failed' });
+  inject();
+  inject();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new']);
+  assert.equal(acks().length, 2);
   hello('new');
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(creates, 3);
   assert.deepEqual(opened, ['new', 'new']);
-  assert.deepEqual(acks().map(m => m.ok), [false, false, true]);
+  assert.deepEqual(plain(acks()[2]), { kind: 'workspaceBootstrapAck', ok: false, reason: 'Error: open failed' });
+  dispose();
+  b.apply();
+  hello('new');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(creates, 3);
+  assert.deepEqual(opened, ['new', 'new', 'new']);
+  assert.deepEqual(acks().map(m => m.ok), [false, false, false, true]);
 });
 
 test('精确打开相对路径时，已选会话缺少 cwd 不得回落到工作区根', (t) => {

@@ -460,7 +460,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
       case 'bridgeSnapshotTurn':
       case 'bridgeSnapshotStateQuery':
         // 桥接消息统一走 host 的 handleBridgeMessage（外链/文件/图片落盘与删除，白名单与路径安全在 host 层）
-        void handleBridgeMessage(msg, this.bridgeDeps());
+        void handleBridgeMessage(msg, this.bridgeDeps(msg));
         break;
       case 'bridgeImageOpenFailed':
         // 桥接在 iframe 内读取图片（blob/data URL）失败：给出可见提示
@@ -529,8 +529,9 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   }
 
   /** 桥接落盘/删除依赖：图片缓存写文件/删文件（node:fs/promises）与回执投递（webview.postMessage） */
-  private bridgeDeps(): Parameters<typeof handleBridgeMessage>[1] {
+  private bridgeDeps(msg?: PanelMessage): Parameters<typeof handleBridgeMessage>[1] {
     const generation = this.openGeneration;
+    const exactOpen = msg?.type === 'bridgeOpenFile' && msg.version === 2;
     let roots: Promise<string[]> | undefined;
     const folders = this.supportedFolders();
     return {
@@ -558,7 +559,10 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         editor.revealRange(editor.selection);
       },
       // 用户提示统一走 vscode.window.showWarningMessage（host 层不 import vscode，保持纯逻辑可单测）
-      showWarning: (m) => void vscode.window.showWarningMessage(m),
+      showWarning: (m) => {
+        if (exactOpen && generation !== this.openGeneration) return;
+        void vscode.window.showWarningMessage(m);
+      },
       workspaceRoot: this.workspaceRoot(), // 工作区根目录：openFile 相对路径解析的兜底基准
       // 页面只转发来文件名时的兜底（issue #43）：按名字在工作区里找，返回原始 Uri 而不是 fsPath
       findFilesByName: async (name) => {
@@ -597,7 +601,9 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
           return;
         }
         const opened = await vscode.env.openExternal(uri);
-        if (opened === false) await vscode.commands.executeCommand('revealInExplorer', uri);
+        if (opened === false && generation === this.openGeneration) {
+          await vscode.commands.executeCommand('revealInExplorer', uri);
+        }
       },
       readFileText: async (p) => {
         try {
