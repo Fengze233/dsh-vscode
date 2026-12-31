@@ -360,6 +360,10 @@ export function resolveFileEntryPath(btn) {
   const title = (btn.getAttribute('title') ?? '').trim();
   if (title !== '') return title;
 
+  // DSH 0.2.2-rc.5 的 Markdown 图片链接启用悬停预览时省略 title。
+  // 文字是任意别名（甚至可能像另一个路径），让持有真实路径的原生 onClick 处理。
+  if (typeof btn.matches === 'function' && btn.matches('button[class*="fileMention"][class*="fileLink"]')) return null;
+
   const label = (btn.getAttribute('aria-label') ?? '').trim();
   if (label === '') {
     // 最后兜底：纯文本内容（DSH 早期版本的文件名按钮没有 title/aria-label）

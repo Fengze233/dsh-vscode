@@ -102,6 +102,17 @@ test('resolveFileEntryPath：排除 aria-haspopup 的宿主菜单触发按钮', 
   assert.equal(resolveFileEntryPath(fakeBtn({ title: 'docs/a.md', haspopup: true })), null);
 });
 
+test('resolveFileEntryPath：预览链接没有 title 时保留 DSH 原生点击，不猜测显示文字', () => {
+  const link = (text: string, title?: string) => ({
+    ...fakeBtn({ text, title }),
+    matches: (sel: string) => sel === 'button[class*="fileMention"][class*="fileLink"]',
+  });
+  for (const text of ['图片对照', 'Before / After', 'other.png', 'docs/wrong.png']) {
+    assert.equal(resolveFileEntryPath(link(text)), null);
+  }
+  assert.equal(resolveFileEntryPath(link('图片对照', '/work/图 片.png')), '/work/图 片.png');
+});
+
 test('resolveFileEntryPath：无 title/aria-label 时退回纯文本文件名', () => {
   assert.equal(resolveFileEntryPath(fakeBtn({ text: 'src/main.ts' })), 'src/main.ts');
   assert.equal(resolveFileEntryPath(fakeBtn({ text: '   ' })), null);
