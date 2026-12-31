@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveBridgePath, handleBridgeMessage, saveImageToCwd, deleteImageFiles, cleanupAllImageCaches, cleanupStaleImageCaches, createImageRegistry } from '../../src/bridge/host';
 
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 // 跨平台绝对路径：Windows 上 '/x' 不是绝对路径（isAbsolute 返回 false），
@@ -18,6 +19,20 @@ const ROOT = abs('/root');
 const WS_ROOT = join(WS, 'root');
 const IMG0 = join(WS, 'dsh-imgcache-a-0.png');
 const IMG1 = join(WS, 'dsh-imgcache-a-1.jpg');
+
+test('resolveBridgePath 仅展开宿主当前用户的家目录前缀', () => {
+  const home = homedir();
+  assert.deepEqual(resolveBridgePath('~', undefined, undefined), { kind: 'abs', path: home });
+  for (const raw of ['~/.dsh/skills/demo.md', '~/中文 目录/a.md', '~//docs/a.md']) {
+    assert.deepEqual(resolveBridgePath(raw, PROJ, WS), { kind: 'abs', path: join(home, raw.slice(2)) });
+  }
+  for (const raw of ['~other/a.md', 'dir/~/a.md', './~/a.md']) {
+    assert.deepEqual(resolveBridgePath(raw, PROJ, WS), { kind: 'abs', path: resolve(PROJ, raw) });
+  }
+  assert.deepEqual(resolveBridgePath('~\\a.md', PROJ, WS), {
+    kind: 'abs', path: process.platform === 'win32' ? join(home, 'a.md') : join(PROJ, '~\\a.md'),
+  });
+});
 
 test('resolveBridgePath 处理绝对/相对/危险协议', () => {
   // 绝对路径直接采用（忽略 cwd 与工作区根）

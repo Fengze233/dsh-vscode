@@ -3,6 +3,7 @@
 // VS Code 动作（打开外部浏览器 / 打开文本文档），并做协议白名单与路径解析的纵深防御。
 // 依赖注入设计：生产侧接 vscode API（openExternal / showTextDocument），测试侧注入假实现，
 // 保证纯逻辑可被 node:test 直接验证。
+import { homedir } from 'node:os';
 import { isAbsolute, resolve, join, basename } from 'node:path';
 import { t } from '../i18n';
 import type { PanelMessage } from '../panel/html';
@@ -288,6 +289,10 @@ export function resolveBridgePath(raw: string, sessionCwd: string | undefined, w
   }
   // 绝对路径直接采用（跨平台：Windows 盘符与 POSIX / 开头都算绝对）
   if (isAbsolute(raw)) return { kind: 'abs', path: raw };
+  // Remote SSH 使用扩展宿主的家目录；不展开 ~user 或路径中间的 ~。
+  if (raw === '~' || raw.startsWith('~/') || (process.platform === 'win32' && raw.startsWith('~\\'))) {
+    return { kind: 'abs', path: join(homedir(), raw.slice(2)) };
+  }
   // 相对路径：优先用会话 cwd，缺失时退回工作区根；两者都无则无法解析
   const base = sessionCwd ?? workspaceRoot;
   if (base === undefined) return { kind: 'invalid' };
